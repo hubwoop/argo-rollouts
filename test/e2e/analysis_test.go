@@ -5,6 +5,8 @@ package e2e
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -34,7 +36,7 @@ func (s *AnalysisSuite) SetupSuite() {
 	s.ApplyManifests("@functional/analysistemplate-fail-multiple-job.yaml")
 	s.ApplyManifests("@functional/analysistemplate-long-running-job.yaml")
 	s.ApplyManifests("@functional/analysistemplate-invalid-image-job.yaml")
-	s.ApplyManifests("@functional/analysistemplate-invalid-image-job-deadline.yaml")
+	s.ApplyManifests("@functional/analysistemplate-long-running-job-deadline.yaml")
 }
 
 // convenience to generate a new service with a given name
@@ -592,6 +594,17 @@ spec:
 
 // TestMultipleAnalysis verifies we merge analysis templates properly when multiple are specified
 func (s *AnalysisSuite) TestMultipleAnalysis() {
+	// Local web metric endpoint (the e2e controller runs on the same host as the tests).
+	// Only succeeds when the rollout's args override the templates' SHOULD-NOT-USE defaults.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/argoproj/argo-rollouts" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
 	s.Given().
 		RolloutObjects(`
 apiVersion: argoproj.io/v1alpha1
@@ -608,12 +621,12 @@ spec:
     count: 1
     provider:
       web:
-        url: https://{{args.host}}/repos/{{args.repo}}
+        url: http://{{args.host}}/repos/{{args.repo}}
   - name: metric-2
     count: 1
     provider:
       web:
-        url: https://{{args.host}}/repos/{{args.repo}}`).
+        url: http://{{args.host}}/repos/{{args.repo}}`).
 		RolloutObjects(`
 apiVersion: argoproj.io/v1alpha1
 kind: AnalysisTemplate
@@ -629,13 +642,13 @@ spec:
     count: 1
     provider:
       web:
-        url: https://{{args.host}}/repos/{{args.repo}}
+        url: http://{{args.host}}/repos/{{args.repo}}
   - name: metric-4
     count: 1
     provider:
       web:
-        url: https://{{args.host}}/repos/{{args.repo}}`).
-		RolloutObjects(`
+        url: http://{{args.host}}/repos/{{args.repo}}`).
+		RolloutObjects(fmt.Sprintf(`
 apiVersion: argoproj.io/v1alpha1
 kind: Rollout
 metadata:
@@ -653,7 +666,7 @@ spec:
           - templateName: template-b
           args:
           - name: host
-            value: api.github.com
+            value: %s
           - name: repo
             value: argoproj/argo-rollouts
   template:
@@ -667,7 +680,7 @@ spec:
         resources:
           requests:
             memory: 16Mi
-            cpu: 5m`).
+            cpu: 5m`, server.Listener.Addr().String())).
 		When().
 		ApplyManifests().
 		WaitForRolloutStatus("Healthy").
@@ -683,6 +696,36 @@ spec:
 func (s *AnalysisSuite) TestAnalysisWithSecret() {
 	s.Given().
 		RolloutObjects("@functional/rollout-secret.yaml").
+		When().
+		ApplyManifests().
+		WaitForRolloutStatus("Healthy").
+		Then().
+		ExpectAnalysisRunCount(0).
+		When().
+		UpdateSpec().
+		WaitForRolloutStatus("Paused").
+		Then().
+		Assert(func(t *fixtures.Then) {
+			ar := t.GetRolloutAnalysisRuns().Items[0]
+			assert.Equal(s.T(), v1alpha1.AnalysisPhaseSuccessful, ar.Status.Phase)
+			metricResult := ar.Status.MetricResults[0]
+			assert.Equal(s.T(), int32(2), metricResult.Count)
+		}).
+		When().
+		WaitForInlineAnalysisRunPhase("Successful").
+		PromoteRollout().
+		WaitForRolloutStatus("Healthy").
+		Then().
+		ExpectStableRevision("2")
+}
+
+// TestAnalysisWithSharedSecret verifies the opt-in shared-secret feature end to end: an AnalysisRun
+// resolves a secretKeyRef marked sharedSecret: true from the controller's configured
+// --analysis-shared-secret-namespace (argo-rollouts) rather than its own namespace. The secret carries
+// the argo-rollouts.argoproj.io/shared-secret label so it passes the default strict-mode check.
+func (s *AnalysisSuite) TestAnalysisWithSharedSecret() {
+	s.Given().
+		RolloutObjects("@functional/rollout-shared-secret.yaml").
 		When().
 		ApplyManifests().
 		WaitForRolloutStatus("Healthy").
@@ -753,7 +796,69 @@ func (s *AnalysisSuite) TestBackgroundAnalysisWithArgs() {
 		WaitForBackgroundAnalysisRunPhase("Successful")
 }
 
-func (s *AnalysisSuite) TestCanaryBackgroundAnalysisLongRunningJobTermination() {
+func (s *AnalysisSuite) TestCanaryInlineAnalysisLongRunningJobWithDeadline() {
+	s.Given().
+		RolloutObjects("@functional/rollout-inline-long-running-job-deadline.yaml").
+		When().
+		ApplyManifests().
+		WaitForRolloutStatus("Healthy").
+		Then().
+		ExpectAnalysisRunCount(0).
+		When().
+		UpdateSpec().
+		WaitForRolloutStatus("Degraded").
+		Then().
+		ExpectAnalysisRunCount(1).
+		When().
+		WaitForInlineAnalysisRunPhase("Failed").
+		Then().
+		Assert(func(t *fixtures.Then) {
+			ar := t.GetRolloutAnalysisRuns().Items[0]
+			assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, ar.Status.Phase)
+			if len(ar.Status.MetricResults) > 0 {
+				metricResult := ar.Status.MetricResults[0]
+				assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, metricResult.Phase)
+				if len(metricResult.Measurements) > 0 {
+					measurement := metricResult.Measurements[len(metricResult.Measurements)-1]
+					// The job that was terminated due to deadline should be Failed
+					assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, measurement.Phase)
+				}
+			}
+		})
+}
+
+func (s *AnalysisSuite) TestCanaryBackgroundAnalysisLongRunningJobWithDeadline() {
+	s.Given().
+		RolloutObjects("@functional/rollout-background-long-running-job-deadline.yaml").
+		When().
+		ApplyManifests().
+		WaitForRolloutStatus("Healthy").
+		Then().
+		ExpectAnalysisRunCount(0).
+		When().
+		UpdateSpec().
+		WaitForRolloutStatus("Degraded").
+		Then().
+		ExpectAnalysisRunCount(1).
+		When().
+		WaitForBackgroundAnalysisRunPhase("Failed").
+		Then().
+		Assert(func(t *fixtures.Then) {
+			ar := t.GetBackgroundAnalysisRun()
+			assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, ar.Status.Phase)
+			if len(ar.Status.MetricResults) > 0 {
+				metricResult := ar.Status.MetricResults[0]
+				assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, metricResult.Phase)
+				if len(metricResult.Measurements) > 0 {
+					measurement := metricResult.Measurements[len(metricResult.Measurements)-1]
+					// The job that was terminated due to deadline should be Failed
+					assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, measurement.Phase)
+				}
+			}
+		})
+}
+
+func (s *AnalysisSuite) TestCanaryBackgroundAnalysisLongRunningJob() {
 	s.Given().
 		RolloutObjects("@functional/rollout-background-long-running-job.yaml").
 		When().
@@ -798,22 +903,22 @@ func (s *AnalysisSuite) TestCanaryInlineAnalysisInvalidImageJob() {
 		ExpectAnalysisRunCount(0).
 		When().
 		UpdateSpec().
-		WaitForRolloutStatus("Degraded").
+		WaitForRolloutStatus("Paused"). // paused because of inconclusive rollout/analysis status, not inline pause
 		Then().
 		ExpectAnalysisRunCount(1).
-		When().
-		WaitForInlineAnalysisRunPhase("Failed").
-		Then().
+		ExpectInlineAnalysisRunPhase("Inconclusive").
 		Assert(func(t *fixtures.Then) {
 			ar := t.GetRolloutAnalysisRuns().Items[0]
-			assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, ar.Status.Phase)
+			assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, ar.Status.Phase)
 			if len(ar.Status.MetricResults) > 0 {
 				metricResult := ar.Status.MetricResults[0]
-				assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, metricResult.Phase)
+				assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, metricResult.Phase)
 				if len(metricResult.Measurements) > 0 {
 					measurement := metricResult.Measurements[len(metricResult.Measurements)-1]
-					// The job that was terminated due to deadline should be Failed
-					assert.Equal(s.T(), v1alpha1.AnalysisPhaseFailed, measurement.Phase)
+					// A job pod stuck in ErrImagePull/ImagePullBackOff/InvalidImageName
+					// (without a deadline) should produce an Inconclusive measurement, which
+					// pauses the rollout with reason InconclusiveAnalysisRun instead of failing it.
+					assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, measurement.Phase)
 				}
 			}
 		})
@@ -831,13 +936,9 @@ func (s *AnalysisSuite) TestCanaryBackgroundAnalysisInvalidImageJob() {
 		UpdateSpec().
 		WaitForRolloutStatus("Paused").
 		Then().
-		ExpectAnalysisRunCount(1).
-		ExpectBackgroundAnalysisRunPhase("Running").
-		When().
-		PromoteRollout().
-		WaitForRolloutStatus("Healthy").
-		WaitForBackgroundAnalysisRunPhase("Inconclusive").
-		Then().
+		ExpectAnalysisRunCount(2).
+		ExpectInlineAnalysisRunPhase("Running").
+		ExpectBackgroundAnalysisRunPhase("Inconclusive").
 		Assert(func(t *fixtures.Then) {
 			ar := t.GetBackgroundAnalysisRun()
 			assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, ar.Status.Phase)
@@ -846,7 +947,6 @@ func (s *AnalysisSuite) TestCanaryBackgroundAnalysisInvalidImageJob() {
 				assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, metricResult.Phase)
 				if len(metricResult.Measurements) > 0 {
 					measurement := metricResult.Measurements[len(metricResult.Measurements)-1]
-					// The job that failed to start should be Inconclusive, not Successful as it never run at all
 					assert.Equal(s.T(), v1alpha1.AnalysisPhaseInconclusive, measurement.Phase)
 				}
 			}

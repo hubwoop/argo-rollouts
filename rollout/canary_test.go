@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -45,6 +46,10 @@ func newCanaryRollout(name string, replicas int, revisionHistoryLimit *int32, st
 	rollout.Status.CurrentStepHash = conditions.ComputeStepHash(rollout)
 	rollout.Status.CurrentPodHash = hash.ComputePodTemplateHash(&rollout.Spec.Template, rollout.Status.CollisionCount)
 	rollout.Status.Selector = metav1.FormatLabelSelector(rollout.Spec.Selector)
+	pastTime := metav1.Time{Time: timeutil.MetaNow().Time.Add(time.Second * -10)}
+	rollout.Status.Duration = &v1alpha1.RolloutDurationStatus{
+		RolloutStartedAt: &pastTime,
+	}
 	rollout.Status.Phase, rollout.Status.Message = rolloututil.CalculateRolloutPhase(rollout.Spec, rollout.Status)
 	return rollout
 }
@@ -82,18 +87,19 @@ func TestCanaryRolloutBumpVersion(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, rs1)
 	f.replicaSetLister = append(f.replicaSetLister, rs1)
 
-	createdRSIndex := f.expectCreateReplicaSetAction(rs2)
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)                  // scale up RS
+	createdRSIndex := f.expectCreateReplicaSetAction(rs2)                  // create RS
 	updatedRolloutRevisionIndex := f.expectUpdateRolloutAction(r2)         // update rollout revision
 	updatedRolloutConditionsIndex := f.expectUpdateRolloutStatusAction(r2) // update rollout conditions
-	f.expectPatchRolloutAction(r2)
-	f.run(getKey(r2, t))
+	f.expectGetRolloutAction(r2)                                           // second reconciliation
+	f.expectPatchRolloutAction(r2)                                         // patch status
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)                   // scale up RS
+	f.runWithSyncs(getKey(r2, t), 2)
 
 	createdRS := f.getCreatedReplicaSet(createdRSIndex)
 	assert.Equal(t, int32(0), *createdRS.Spec.Replicas)
 	assert.Equal(t, "2", createdRS.Annotations[annotations.RevisionAnnotation])
 
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(1), *updatedRS.Spec.Replicas)
 
 	updatedRollout := f.getUpdatedRollout(updatedRolloutRevisionIndex)
@@ -178,13 +184,16 @@ func TestCanaryRolloutEnterPauseState(t *testing.T) {
 			"conditions": %s,
 			"controllerPause": true,
 			"phase": "Paused",
-			"message": "%s"
+			"message": "%s",
+			"duration": {
+				"manualPauseStartedAt": "%s"
+			}
 		}
 	}`
 
 	conditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, r2, false, "", false)
 	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
-	expectedPatchWithoutObservedGen := fmt.Sprintf(expectedPatchTemplate, v1alpha1.PauseReasonCanaryPauseStep, now, conditions, v1alpha1.PauseReasonCanaryPauseStep)
+	expectedPatchWithoutObservedGen := fmt.Sprintf(expectedPatchTemplate, v1alpha1.PauseReasonCanaryPauseStep, now, conditions, v1alpha1.PauseReasonCanaryPauseStep, now)
 	expectedPatch := calculatePatch(r2, expectedPatchWithoutObservedGen)
 	assert.JSONEq(t, expectedPatch, patch)
 }
@@ -288,14 +297,16 @@ func TestCanaryRolloutResetProgressDeadlineOnRetry(t *testing.T) {
 
 	r2 = updateCanaryRolloutStatus(r2, rs1PodHash, 10, 0, 10, false)
 	r2.Status.Abort = false
+	r2.Status.ObservedGeneration = strconv.Itoa(int(r2.Generation))
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	addPausedConditionPatch := f.expectPatchRolloutAction(r2)
-	f.expectPatchRolloutAction(r2)
+	// The retry condition patch modifies the rollout and the controller exits early,
+	// so only a single patch happens in this reconciliation.
+	resetDeadlinePatch := f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	patch := f.getPatchedRollout(addPausedConditionPatch)
+	patch := f.getPatchedRollout(resetDeadlinePatch)
 	_, retryCondition := newProgressingCondition(conditions.RolloutRetryReason, r2, "")
 	expectedPatch := fmt.Sprintf(`{
 		"status": {
@@ -304,7 +315,7 @@ func TestCanaryRolloutResetProgressDeadlineOnRetry(t *testing.T) {
 			"message": "more replicas need to be updated"
 		}
 	}`, retryCondition)
-	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	assert.JSONEq(t, expectedPatch, patch)
 }
 
 func TestCanaryRolloutIncrementStepAfterUnPaused(t *testing.T) {
@@ -382,12 +393,17 @@ func TestCanaryRolloutUpdateStatusWhenAtEndOfSteps(t *testing.T) {
 			"stableRS": "%s",
 			"conditions": %s,
 			"phase": "Healthy",
-			"message": null
+			"message": null,
+			"duration": {
+				"completionStatus": "Promoted",
+				"finishedAt": "%s"
+			}
 		}
 	}`
-
-	expectedPatch := fmt.Sprintf(expectedPatchWithoutStableRS, expectedStableRS, generateConditionsPatchWithCompleted(true, conditions.ReplicaSetUpdatedReason, rs2, false, "", true))
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
+	expectedPatch := fmt.Sprintf(expectedPatchWithoutStableRS, expectedStableRS, generateConditionsPatchWithCompleted(true, conditions.ReplicaSetUpdatedReason, rs2, false, "", true), now)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 }
 
 func TestResetCurrentStepIndexOnStepChange(t *testing.T) {
@@ -416,10 +432,11 @@ func TestResetCurrentStepIndexOnStepChange(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	f.expectUpdateRolloutStatusAction(r2)
-	patchIndex := f.expectPatchRolloutAction(r2)
-	createRSIndex := f.expectCreateReplicaSetAction(rs1)
-	f.run(getKey(r2, t))
+	createRSIndex := f.expectCreateReplicaSetAction(rs1) // sync 1: create RS
+	f.expectUpdateRolloutStatusAction(r2)                // sync 1: update status
+	f.expectGetRolloutAction(r2)                         // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r2)         // sync 2: patch status
+	f.runWithSyncs(getKey(r2, t), 2)
 	createdRS := f.getCreatedReplicaSet(createRSIndex)
 
 	patch := f.getPatchedRollout(patchIndex)
@@ -428,12 +445,17 @@ func TestResetCurrentStepIndexOnStepChange(t *testing.T) {
 			"currentStepIndex":0,
 			"currentPodHash": "%s",
 			"currentStepHash": "%s",
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"rolloutStartedAt": "%s"
+			}
 		}
 	}`
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
 	newConditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, createdRS, false, "", false)
-	expectedPatch := fmt.Sprintf(expectedPatchWithoutPodHash, expectedCurrentPodHash, expectedCurrentStepHash, newConditions)
+	expectedPatch := fmt.Sprintf(expectedPatchWithoutPodHash, expectedCurrentPodHash, expectedCurrentStepHash, newConditions, now)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 }
 
 func TestResetCurrentStepIndexOnPodSpecChange(t *testing.T) {
@@ -460,11 +482,12 @@ func TestResetCurrentStepIndexOnPodSpecChange(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	f.expectUpdateRolloutStatusAction(r2)
-	patchIndex := f.expectPatchRolloutAction(r2)
-	createdRSIndex := f.expectCreateReplicaSetAction(rs1)
+	createdRSIndex := f.expectCreateReplicaSetAction(rs1) // sync 1: create RS
+	f.expectUpdateRolloutStatusAction(r2)                 // sync 1: update status
+	f.expectGetRolloutAction(r2)                          // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r2)          // sync 2: patch status
 
-	f.run(getKey(r2, t))
+	f.runWithSyncs(getKey(r2, t), 2)
 
 	patch := f.getPatchedRollout(patchIndex)
 	updatedRS := f.getUpdatedReplicaSet(createdRSIndex)
@@ -473,13 +496,17 @@ func TestResetCurrentStepIndexOnPodSpecChange(t *testing.T) {
 		"status": {
 			"currentStepIndex":0,
 			"currentPodHash": "%s",
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"rolloutStartedAt": "%s"
+			}
 		}
 	}`
 	newConditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, updatedRS, false, "", false)
-
-	expectedPatch := fmt.Sprintf(expectedPatchWithoutPodHash, expectedCurrentPodHash, newConditions)
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
+	expectedPatch := fmt.Sprintf(expectedPatchWithoutPodHash, expectedCurrentPodHash, newConditions, now)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 }
 
 func TestCanaryRolloutCreateFirstReplicasetNoSteps(t *testing.T) {
@@ -487,17 +514,20 @@ func TestCanaryRolloutCreateFirstReplicasetNoSteps(t *testing.T) {
 	defer f.Close()
 
 	r := newCanaryRollout("foo", 10, nil, nil, nil, intstr.FromInt(1), intstr.FromInt(0))
+	// simulate a brand-new rollout
 	r.Status.CurrentPodHash = ""
+	r.Status.Duration = nil
 	f.rolloutLister = append(f.rolloutLister, r)
 	f.objects = append(f.objects, r)
 
 	rs := newReplicaSet(r, 1)
 
-	f.expectCreateReplicaSetAction(rs)
-	f.expectUpdateReplicaSetAction(rs) // scale up rs
-	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r)
-	patchIndex := f.expectPatchRolloutAction(r)
-	f.run(getKey(r, t))
+	f.expectCreateReplicaSetAction(rs)                          // sync 1: create RS
+	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r) // sync 1: update status
+	f.expectGetRolloutAction(r)                                 // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r)                 // sync 2: patch status
+	f.expectPatchReplicaSetAction(rs)                           // sync 2: scale up rs
+	f.runWithSyncs(getKey(r, t), 2)
 
 	updatedRollout := f.getUpdatedRollout(updatedRolloutIndex)
 	progressingCondition := conditions.GetRolloutCondition(updatedRollout.Status, v1alpha1.RolloutProgressing)
@@ -507,17 +537,21 @@ func TestCanaryRolloutCreateFirstReplicasetNoSteps(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf(conditions.NewReplicaSetMessage, rs.Name), progressingCondition.Message)
 
 	patch := f.getPatchedRollout(patchIndex)
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
 	expectedPatch := `{
 		"status":{
 			"stableRS":"` + rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey] + `",
 			"currentPodHash":"` + rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey] + `",
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"rolloutStartedAt": "` + now + `"
+			}
 		}
 	}`
-
 	newConditions := generateConditionsPatchWithCompleted(false, conditions.ReplicaSetUpdatedReason, rs, false, "", true)
 
 	assert.JSONEq(t, calculatePatch(r, fmt.Sprintf(expectedPatch, newConditions)), patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func TestCanaryRolloutCreateFirstReplicasetWithSteps(t *testing.T) {
@@ -527,17 +561,20 @@ func TestCanaryRolloutCreateFirstReplicasetWithSteps(t *testing.T) {
 		SetWeight: int32Ptr(10),
 	}}
 	r := newCanaryRollout("foo", 10, nil, steps, nil, intstr.FromInt(1), intstr.FromInt(0))
+	// simulate a brand-new rollout
 	r.Status.CurrentPodHash = ""
+	r.Status.Duration = nil
 	f.rolloutLister = append(f.rolloutLister, r)
 	f.objects = append(f.objects, r)
 
 	rs := newReplicaSet(r, 1)
 
-	f.expectCreateReplicaSetAction(rs)
-	f.expectUpdateReplicaSetAction(rs) // scale up rs
-	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r)
-	patchIndex := f.expectPatchRolloutAction(r)
-	f.run(getKey(r, t))
+	f.expectCreateReplicaSetAction(rs)                          // sync 1: create RS
+	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r) // sync 1: update status
+	f.expectGetRolloutAction(r)                                 // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r)                 // sync 2: patch status
+	f.expectPatchReplicaSetAction(rs)                           // sync 2: scale up rs
+	f.runWithSyncs(getKey(r, t), 2)
 
 	updatedRollout := f.getUpdatedRollout(updatedRolloutIndex)
 	progressingCondition := conditions.GetRolloutCondition(updatedRollout.Status, v1alpha1.RolloutProgressing)
@@ -547,17 +584,22 @@ func TestCanaryRolloutCreateFirstReplicasetWithSteps(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf(conditions.NewReplicaSetMessage, rs.Name), progressingCondition.Message)
 
 	patch := f.getPatchedRollout(patchIndex)
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
 	expectedPatchWithSub := `{
 		"status":{
 			"stableRS":"` + rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey] + `",
 			"currentStepIndex":1,
 			"currentPodHash":"` + rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey] + `",
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"rolloutStartedAt": "` + now + `"
+			}
 		}
 	}`
 	expectedPatch := fmt.Sprintf(expectedPatchWithSub, generateConditionsPatchWithCompleted(false, conditions.ReplicaSetUpdatedReason, rs, false, "", true))
 
 	assert.JSONEq(t, calculatePatch(r, expectedPatch), patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func TestCanaryRolloutWithMaxWeightInTrafficRouting(t *testing.T) {
@@ -626,15 +668,16 @@ func TestCanaryRolloutWithMaxWeightInTrafficRouting(t *testing.T) {
 		f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
 		f.ingressLister = append(f.ingressLister, ingressutil.NewLegacyIngress(ing))
 
-		createdRSIndex := f.expectCreateReplicaSetAction(rs2)
-		updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
-		updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r2)
-		f.expectPatchRolloutAction(r2)
-		f.run(getKey(r2, t))
+		createdRSIndex := f.expectCreateReplicaSetAction(rs2)        // sync 1: create RS
+		updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r2) // sync 1: update status
+		f.expectGetRolloutAction(r2)                                 // re-seed between syncs
+		f.expectPatchRolloutAction(r2)                               // sync 2: patch status
+		updatedRSIndex := f.expectPatchReplicaSetAction(rs2)         // sync 2: scale up RS
+		f.runWithSyncs(getKey(r2, t), 2)
 
 		createdRS := f.getCreatedReplicaSet(createdRSIndex)
 		assert.Equal(t, tc.expectedCreatedReplicas, *createdRS.Spec.Replicas)
-		updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+		updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 		assert.Equal(t, tc.expectedUpdatedReplicas, *updatedRS.Spec.Replicas)
 
 		updatedRollout := f.getUpdatedRollout(updatedRolloutIndex)
@@ -665,15 +708,16 @@ func TestCanaryRolloutCreateNewReplicaWithCorrectWeight(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, rs1)
 	f.replicaSetLister = append(f.replicaSetLister, rs1)
 
-	createdRSIndex := f.expectCreateReplicaSetAction(rs2)
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
-	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r2)
-	f.expectPatchRolloutAction(r2)
-	f.run(getKey(r2, t))
+	createdRSIndex := f.expectCreateReplicaSetAction(rs2)        // sync 1: create RS
+	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r2) // sync 1: update status
+	f.expectGetRolloutAction(r2)                                 // re-seed between syncs
+	f.expectPatchRolloutAction(r2)                               // sync 2: patch status
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)         // sync 2: scale up RS
+	f.runWithSyncs(getKey(r2, t), 2)
 
 	createdRS := f.getCreatedReplicaSet(createdRSIndex)
 	assert.Equal(t, int32(0), *createdRS.Spec.Replicas)
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(1), *updatedRS.Spec.Replicas)
 
 	updatedRollout := f.getUpdatedRollout(updatedRolloutIndex)
@@ -705,11 +749,11 @@ func TestCanaryRolloutScaleUpNewReplicaWithCorrectWeight(t *testing.T) {
 	rs2 := newReplicaSetWithStatus(r2, 1, 1)
 	f.kubeobjects = append(f.kubeobjects, rs2)
 	f.replicaSetLister = append(f.replicaSetLister, rs2)
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)
 	f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(2), *updatedRS.Spec.Replicas)
 }
 
@@ -734,14 +778,13 @@ func TestCanaryRolloutScaleDownStableToMatchWeight(t *testing.T) {
 	rs2 := newReplicaSetWithStatus(r2, 0, 0)
 	f.kubeobjects = append(f.kubeobjects, rs2)
 	f.replicaSetLister = append(f.replicaSetLister, rs2)
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs1)
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs1)
 	f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	expectedRS1 := rs1.DeepCopy()
-	expectedRS1.Spec.Replicas = int32Ptr(9)
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
-	assert.Equal(t, expectedRS1, updatedRS)
+	// Only the scale of rs1 changes: its desired-replicas annotation is already 10.
+	assert.Equal(t, rs1.Name, f.getPatchedReplicaSet(updatedRSIndex).Name)
+	assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"%s"},"spec":{"replicas":9}}`, rs1.UID), f.getReplicaSetScalePatch(updatedRSIndex))
 }
 
 func TestCanaryRolloutScaleDownOldRs(t *testing.T) {
@@ -764,16 +807,13 @@ func TestCanaryRolloutScaleDownOldRs(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, rs1, rs2, rs3)
 	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2, rs3)
 
-	updateRSIndex := f.expectUpdateReplicaSetAction(rs2)
+	updateRSIndex := f.expectPatchReplicaSetAction(rs2)
 	f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	expectedRS2 := rs2.DeepCopy()
-	expectedRS2.Spec.Replicas = int32Ptr(0)
-	expectedRS2.Annotations[annotations.DesiredReplicasAnnotation] = "10"
-	updatedRS := f.getUpdatedReplicaSet(updateRSIndex)
-
-	assert.Equal(t, expectedRS2, updatedRS)
+	// Only the scale of rs2 changes: its desired-replicas annotation is already 10.
+	assert.Equal(t, rs2.Name, f.getPatchedReplicaSet(updateRSIndex).Name)
+	assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"%s"},"spec":{"replicas":0}}`, rs2.UID), f.getReplicaSetScalePatch(updateRSIndex))
 }
 
 // TestCanaryRolloutScaleDownOldRsDontScaleDownTooMuch catches a bug where we scaled down too many old replicasets
@@ -795,14 +835,14 @@ func TestCanaryRolloutScaleDownOldRsDontScaleDownTooMuch(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, rs1, rs2, rs3)
 	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2, rs3)
 
-	updatedRS1Index := f.expectUpdateReplicaSetAction(rs1)
-	updatedRS2Index := f.expectUpdateReplicaSetAction(rs2)
+	updatedRS1Index := f.expectPatchReplicaSetAction(rs1)
+	updatedRS2Index := f.expectPatchReplicaSetAction(rs2)
 	f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	updatedRS1 := f.getUpdatedReplicaSet(updatedRS1Index)
+	updatedRS1 := f.getPatchedReplicaSet(updatedRS1Index)
 	assert.Equal(t, int32(0), *updatedRS1.Spec.Replicas)
-	updatedRS2 := f.getUpdatedReplicaSet(updatedRS2Index)
+	updatedRS2 := f.getPatchedReplicaSet(updatedRS2Index)
 	assert.Equal(t, int32(4), *updatedRS2.Spec.Replicas)
 }
 
@@ -891,10 +931,10 @@ func TestCanaryScaleDownOldRsDuringInterruptedUpdate(t *testing.T) {
 	f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
 
 	f.expectPatchRolloutAction(r3)
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)
 	f.run(getKey(r3, t))
 
-	updatedRs2 := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRs2 := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(0), *updatedRs2.Spec.Replicas)
 }
 
@@ -935,13 +975,17 @@ func TestRollBackToStable(t *testing.T) {
 		"status":{
 			"currentPodHash": "%s",
 			"currentStepIndex":1,
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"completionStatus": "FastRolledBack"
+			}
 		}
 	}`
 	newConditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, rs1, false, "", true)
 	expectedPatch := fmt.Sprintf(expectedPatchWithoutSub, hash.ComputePodTemplateHash(&r2.Spec.Template, r2.Status.CollisionCount), newConditions)
 	patch := f.getPatchedRollout(patchIndex)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func TestRollBackToActiveReplicaSetWithinWindow(t *testing.T) {
@@ -1016,11 +1060,11 @@ func TestGradualShiftToNewStable(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	updatedR2SIndex := f.expectUpdateReplicaSetAction(rs1)
+	updatedR2SIndex := f.expectPatchReplicaSetAction(rs1)
 	patchIndex := f.expectPatchRolloutAction(r1)
 	f.run(getKey(r2, t))
 
-	updatedRS2 := f.getUpdatedReplicaSet(updatedR2SIndex)
+	updatedRS2 := f.getPatchedReplicaSet(updatedR2SIndex)
 	assert.Equal(t, rs1.Name, updatedRS2.Name)
 	assert.Equal(t, int32(6), *updatedRS2.Spec.Replicas)
 
@@ -1073,7 +1117,10 @@ func TestRollBackToStableAndStepChange(t *testing.T) {
 			"currentPodHash": "%s",
 			"currentStepHash": "%s",
 			"currentStepIndex":1,
-			"conditions": %s
+			"conditions": %s,
+			"duration": {
+				"completionStatus": "FastRolledBack"
+			}
 		}
 	}`
 	newPodHash := hash.ComputePodTemplateHash(&r2.Spec.Template, r2.Status.CollisionCount)
@@ -1082,6 +1129,7 @@ func TestRollBackToStableAndStepChange(t *testing.T) {
 	expectedPatch := fmt.Sprintf(expectedPatchWithoutSub, newPodHash, newStepHash, newConditions)
 	patch := f.getPatchedRollout(patchIndex)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func TestCanaryRolloutIncrementStepIfSetWeightsAreCorrect(t *testing.T) {
@@ -1747,11 +1795,11 @@ func TestCanaryRolloutScaleWhilePaused(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	updatedIndex := f.expectUpdateReplicaSetAction(rs1)
+	updatedIndex := f.expectPatchReplicaSetAction(rs1)
 	patchIndex := f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
-	updatedRS := f.getUpdatedReplicaSet(updatedIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedIndex)
 	assert.Equal(t, int32(8), *updatedRS.Spec.Replicas)
 
 	patch := f.getPatchedRolloutWithoutConditions(patchIndex)
@@ -1793,9 +1841,10 @@ func TestResumeRolloutAfterPauseDuration(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	_ = f.expectPatchRolloutAction(r2)           // this just sets a conditions. ignore for now
-	patchIndex := f.expectPatchRolloutAction(r2) // this patch should resume the rollout
-	f.run(getKey(r2, t))
+	f.expectPatchRolloutAction(r2)               // sync 1: this just sets a conditions. ignore for now
+	f.expectGetRolloutAction(r2)                 // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r2) // sync 2: this patch should resume the rollout
+	f.runWithSyncs(getKey(r2, t), 2)
 
 	patch := f.getPatchedRollout(patchIndex)
 	var patchObj map[string]any
@@ -1847,15 +1896,22 @@ func TestNoResumeAfterPauseDurationIfUserPaused(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	_ = f.expectPatchRolloutAction(r2) // this just sets a conditions. ignore for now
+	// The conditions patch (after which the controller exits early) now carries the "manually paused" message.
 	patchIndex := f.expectPatchRolloutAction(r2)
-	f.run(getKey(r2, t))
+	f.expectGetRolloutAction(r2) // second reconciliation
+	f.expectPatchRolloutAction(r2)
+	f.runWithSyncs(getKey(r2, t), 2)
 	patch := f.getPatchedRolloutWithoutConditions(patchIndex)
 	expectedPatch := `{
 		"status": {
-			"message": "manually paused"
+			"message": "manually paused",
+			"duration": {
+				"manualPauseStartedAt": "%s"
+			}
 		}
 	}`
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
+	expectedPatch = fmt.Sprintf(expectedPatch, now)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
 }
 
@@ -1899,16 +1955,15 @@ func TestHandleNilNewRSOnScaleAndImageChange(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
 
-	f.expectUpdateRolloutStatusAction(r2)
-	f.expectPatchRolloutAction(r2)
-	patchIndex := f.expectPatchRolloutAction(r2)
+	f.expectCreateReplicaSetAction(rs1)          // sync 1: create RS
+	f.expectUpdateRolloutStatusAction(r2)        // sync 1: update status
+	f.expectGetRolloutAction(r2)                 // re-seed between syncs
+	patchIndex := f.expectPatchRolloutAction(r2) // sync 2: main patch
+	f.expectPatchReplicaSetAction(rs1)           // sync 2: scale RS
+	f.expectPatchReplicaSetAction(rs1)           // sync 2: scale RS
 
-	f.expectCreateReplicaSetAction(rs1)
-	f.expectUpdateReplicaSetAction(rs1)
-	f.expectUpdateReplicaSetAction(rs1)
-
-	f.run(getKey(r2, t))
-	patch := f.getPatchedRollout(patchIndex)
+	f.runWithSyncs(getKey(r2, t), 2)
+	patch := f.getPatchedRolloutWithoutConditions(patchIndex)
 	assert.JSONEq(t, calculatePatch(r2, OnlyObservedGenerationPatch), patch)
 }
 
@@ -1935,14 +1990,16 @@ func TestHandleCanaryAbort(t *testing.T) {
 		r2.Status.Abort = true
 		now := timeutil.MetaNow()
 		r2.Status.AbortedAt = &now
+		r2.Status.Duration.FinishedAt = &now
+		r2.Status.Duration.CompletionStatus = ptr.To(v1alpha1.CompletionStatusAborted)
 		f.rolloutLister = append(f.rolloutLister, r2)
 		f.objects = append(f.objects, r2)
 
-		rsIndex := f.expectUpdateReplicaSetAction(rs2)
+		rsIndex := f.expectPatchReplicaSetAction(rs2)
 		patchIndex := f.expectPatchRolloutAction(r2)
 		f.run(getKey(r2, t))
 
-		updatedRS := f.getUpdatedReplicaSet(rsIndex)
+		updatedRS := f.getPatchedReplicaSet(rsIndex)
 		assert.Equal(t, int32(10), *updatedRS.Spec.Replicas)
 
 		patch := f.getPatchedRollout(patchIndex)
@@ -1989,11 +2046,16 @@ func TestHandleCanaryAbort(t *testing.T) {
 			"status":{
 				"abort": null,
 				"abortedAt": null,
-				"conditions": %s
+				"conditions": %s,
+				"duration": {
+					"completionStatus": "Promoted",
+					"finishedAt": "%s"
+				}
 			}
 		}`
 		newConditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, r1, false, "", true)
-		assert.JSONEq(t, calculatePatch(r1, fmt.Sprintf(expectedPatch, newConditions)), patch)
+		assert.JSONEq(t, calculatePatch(r1, fmt.Sprintf(expectedPatch, newConditions, now.UTC().Format(time.RFC3339))), patch)
+		f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 	})
 }
 

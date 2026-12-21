@@ -1,8 +1,8 @@
 # Metric Plugins
 
-!!! warning "Alpha Feature (Since 1.5.0)"
+!!! warning "Beta Feature (Since 1.5.0)"
 
-    This is an experimental, [alpha-quality](https://github.com/argoproj/argoproj/blob/main/community/feature-status.md#alpha)
+    This is a [beta-quality](https://github.com/argoproj/argoproj/blob/main/community/feature-status.md#beta)
     feature that allows you to support metric providers that are not natively supported.
 
 Argo Rollouts supports getting analysis metrics via 3rd party [plugin system](../plugins.md). This allows users to extend the capabilities of Rollouts
@@ -101,9 +101,21 @@ If you have created a plugin, please submit a PR to add it to this list.
 
 - An AI-powered metric plugin that delegates analysis to an A2A (Agent-to-Agent) agent. The agent autonomously fetches stable/canary pod logs and returns structured analysis, enabling LLM-driven canary evaluation during rollouts.
 
+### [rollouts-plugin-metric-datadog](https://github.com/argoproj-labs/rollouts-plugin-metric-datadog)
+
+- A metric plugin that gates rollouts on Datadog metric queries (v1 and v2 formulas), monitors, and SLOs, with a shared rate limiter and cache across concurrent analyses.
+
+### [rollouts-plugin-metric-holmesgpt](https://github.com/argoproj-labs/rollouts-plugin-metric-holmesgpt)
+
+- A metric plugin that gates rollouts on a [HolmesGPT](https://holmesgpt.dev) `HealthCheck`: an LLM-backed, natural-language health check evaluated by the HolmesGPT operator. The plugin adds rollout context to the query, including the canary and stable pod selectors, and maps the check's pass/fail/error result onto the measurement phase.
+
 ### [rollouts-plugin-metric-honeycomb](https://github.com/argoproj-labs/rollouts-plugin-metric-honeycomb)
 
 - A metric plugin that integrates Honeycomb as an analysis provider for Argo Rollouts.
+
+### [rollouts-plugin-metric-instana](https://github.com/argoproj-labs/rollouts-plugin-metric-instana)
+
+- A metric plugin that integrates IBM Instana as an analysis provider for Argo Rollouts. It enables canary analysis using Instana's application monitoring metrics and custom metric queries.
 
 ### [rollouts-plugin-metric-opensearch](https://github.com/argoproj-labs/rollouts-plugin-metric-opensearch)
 
@@ -117,3 +129,7 @@ If you have created a plugin, please submit a PR to add it to this list.
 
 - This is just a sample plugin that can be used as a starting point for creating your own plugin.
   It is not meant to be used in production. It is based on the built-in prometheus provider.
+
+### [rollouts-plugin-metric-signalfx](https://github.com/argoproj-labs/rollouts-plugin-metric-signalfx)
+
+- A metric plugin that integrates Splunk Observability Cloud (formerly SignalFx) through SignalFlow programs.

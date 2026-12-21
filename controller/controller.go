@@ -108,6 +108,19 @@ type LeaderElectionOptions struct {
 	LeaderElectionRetryPeriod   time.Duration
 }
 
+// leaseLockName returns the name of the lease lock used for leader election. When an
+// instanceID is configured, it is appended to the default lock name so that controllers
+// operating on different instance IDs against a shared cluster elect leaders independently.
+// This mirrors Argo Workflows' behavior:
+// https://github.com/argoproj/argo-workflows/blob/main/cmd/workflow-controller/main.go#L152
+func leaseLockName(instanceID string) string {
+	//Keep backwards compatibility for existing users
+	if instanceID == "" {
+		return defaultLeaderElectionLeaseLockName
+	}
+	return fmt.Sprintf("%s-%s", defaultLeaderElectionLeaseLockName, instanceID)
+}
+
 func NewLeaderElectionOptions() *LeaderElectionOptions {
 	return &LeaderElectionOptions{
 		LeaderElect:                 DefaultLeaderElect,
@@ -138,6 +151,7 @@ type Manager struct {
 	serviceSynced                 cache.InformerSynced
 	ingressSynced                 cache.InformerSynced
 	jobSynced                     cache.InformerSynced
+	jobPodsSynced                 cache.InformerSynced
 	replicasSetSynced             cache.InformerSynced
 	configMapSynced               cache.InformerSynced
 	secretSynced                  cache.InformerSynced
@@ -154,11 +168,17 @@ type Manager struct {
 
 	namespace string
 
+	// instanceID is the value of the --instance-id flag. When set, it is appended to the
+	// leader election lease lock name so that controllers operating on different instance IDs
+	// against a shared cluster elect leaders independently (see leaseLockName).
+	instanceID string
+
 	dynamicInformerFactory               dynamicinformer.DynamicSharedInformerFactory
 	clusterDynamicInformerFactory        dynamicinformer.DynamicSharedInformerFactory
 	istioDynamicInformerFactory          dynamicinformer.DynamicSharedInformerFactory
 	namespaced                           bool
 	kubeInformerFactory                  kubeinformers.SharedInformerFactory
+	replicaSetInformerFactory            kubeinformers.SharedInformerFactory
 	notificationConfigMapInformerFactory kubeinformers.SharedInformerFactory
 	notificationSecretInformerFactory    kubeinformers.SharedInformerFactory
 	jobInformerFactory                   kubeinformers.SharedInformerFactory
@@ -172,45 +192,39 @@ func NewAnalysisManager(
 	kubeclientset kubernetes.Interface,
 	argoprojclientset clientset.Interface,
 	jobInformer batchinformers.JobInformer,
+	jobPodsInformer coreinformers.PodInformer,
 	analysisRunInformer informers.AnalysisRunInformer,
 	analysisTemplateInformer informers.AnalysisTemplateInformer,
 	clusterAnalysisTemplateInformer informers.ClusterAnalysisTemplateInformer,
 	resyncPeriod time.Duration,
-	metricsPort int,
+	metricsServer *metrics.MetricsServer,
 	healthzPort int,
-	k8sRequestProvider *metrics.K8sRequestsCountProvider,
 	dynamicInformerFactory dynamicinformer.DynamicSharedInformerFactory,
 	clusterDynamicInformerFactory dynamicinformer.DynamicSharedInformerFactory,
 	namespaced bool,
 	kubeInformerFactory kubeinformers.SharedInformerFactory,
 	jobInformerFactory kubeinformers.SharedInformerFactory,
+	analysisSharedSecretNamespace string,
+	analysisSharedSecretMode analysis.SharedSecretMode,
 ) *Manager {
 	runtime.Must(rolloutscheme.AddToScheme(scheme.Scheme))
 	log.Info("Creating event broadcaster")
 
-	metricsAddr := fmt.Sprintf(listenAddr, metricsPort)
-	metricsServer := metrics.NewMetricsServer(metrics.ServerConfig{
-		Addr:                          metricsAddr,
-		RolloutLister:                 nil,
-		AnalysisRunLister:             analysisRunInformer.Lister(),
-		AnalysisTemplateLister:        analysisTemplateInformer.Lister(),
-		ClusterAnalysisTemplateLister: clusterAnalysisTemplateInformer.Lister(),
-		ExperimentLister:              nil,
-		K8SRequestProvider:            k8sRequestProvider,
-	})
-
 	healthzServer := NewHealthzServer(fmt.Sprintf(listenAddr, healthzPort))
 	analysisRunWorkqueue := workqueue.NewNamedRateLimitingQueue(queue.DefaultArgoRolloutsRateLimiter(), "AnalysisRuns")
-	recorder := record.NewEventRecorder(kubeclientset, metrics.MetricRolloutEventsTotal, metrics.MetricNotificationFailedTotal, metrics.MetricNotificationSuccessTotal, metrics.MetricNotificationSend, nil)
+	recorder := record.NewEventRecorder(kubeclientset, metrics.MetricRolloutEventsTotal, metrics.MetricNotificationFailedTotal, metrics.MetricNotificationSuccessTotal, metrics.MetricNotificationSend, nil, false)
 	analysisController := analysis.NewController(analysis.ControllerConfig{
-		KubeClientSet:        kubeclientset,
-		ArgoProjClientset:    argoprojclientset,
-		AnalysisRunInformer:  analysisRunInformer,
-		JobInformer:          jobInformer,
-		ResyncPeriod:         resyncPeriod,
-		AnalysisRunWorkQueue: analysisRunWorkqueue,
-		MetricsServer:        metricsServer,
-		Recorder:             recorder,
+		KubeClientSet:                 kubeclientset,
+		ArgoProjClientset:             argoprojclientset,
+		AnalysisRunInformer:           analysisRunInformer,
+		JobInformer:                   jobInformer,
+		JobPodsInformer:               jobPodsInformer,
+		ResyncPeriod:                  resyncPeriod,
+		AnalysisRunWorkQueue:          analysisRunWorkqueue,
+		MetricsServer:                 metricsServer,
+		Recorder:                      recorder,
+		AnalysisSharedSecretNamespace: analysisSharedSecretNamespace,
+		SharedSecretMode:              analysisSharedSecretMode,
 	})
 
 	cm := &Manager{
@@ -218,6 +232,7 @@ func NewAnalysisManager(
 		metricsServer:                 metricsServer,
 		healthzServer:                 healthzServer,
 		jobSynced:                     jobInformer.Informer().HasSynced,
+		jobPodsSynced:                 jobPodsInformer.Informer().HasSynced,
 		analysisRunSynced:             analysisRunInformer.Informer().HasSynced,
 		analysisTemplateSynced:        analysisTemplateInformer.Informer().HasSynced,
 		clusterAnalysisTemplateSynced: clusterAnalysisTemplateInformer.Informer().HasSynced,
@@ -258,6 +273,7 @@ func NewManager(
 	servicesInformer coreinformers.ServiceInformer,
 	ingressWrap *ingressutil.IngressWrap,
 	jobInformer batchinformers.JobInformer,
+	jobPodsInformer coreinformers.PodInformer,
 	rolloutsInformer informers.RolloutInformer,
 	experimentsInformer informers.ExperimentInformer,
 	analysisRunInformer informers.AnalysisRunInformer,
@@ -270,9 +286,8 @@ func NewManager(
 	notificationSecretInformerFactory kubeinformers.SharedInformerFactory,
 	resyncPeriod time.Duration,
 	instanceID string,
-	metricsPort int,
+	metricsServer *metrics.MetricsServer,
 	healthzPort int,
-	k8sRequestProvider *metrics.K8sRequestsCountProvider,
 	nginxIngressClasses []string,
 	albIngressClasses []string,
 	dynamicInformerFactory dynamicinformer.DynamicSharedInformerFactory,
@@ -280,23 +295,16 @@ func NewManager(
 	istioDynamicInformerFactory dynamicinformer.DynamicSharedInformerFactory,
 	namespaced bool,
 	kubeInformerFactory kubeinformers.SharedInformerFactory,
+	replicaSetInformerFactory kubeinformers.SharedInformerFactory,
 	jobInformerFactory kubeinformers.SharedInformerFactory,
 	ephemeralMetadataThreads int,
 	ephemeralMetadataPodRetries int,
+	selfServiceNotificationEnabled bool,
+	analysisSharedSecretNamespace string,
+	analysisSharedSecretMode analysis.SharedSecretMode,
 ) *Manager {
 	runtime.Must(rolloutscheme.AddToScheme(scheme.Scheme))
 	log.Info("Creating event broadcaster")
-
-	metricsAddr := fmt.Sprintf(listenAddr, metricsPort)
-	metricsServer := metrics.NewMetricsServer(metrics.ServerConfig{
-		Addr:                          metricsAddr,
-		RolloutLister:                 rolloutsInformer.Lister(),
-		AnalysisRunLister:             analysisRunInformer.Lister(),
-		AnalysisTemplateLister:        analysisTemplateInformer.Lister(),
-		ClusterAnalysisTemplateLister: clusterAnalysisTemplateInformer.Lister(),
-		ExperimentLister:              experimentsInformer.Lister(),
-		K8SRequestProvider:            k8sRequestProvider,
-	})
 
 	healthzServer := NewHealthzServer(fmt.Sprintf(listenAddr, healthzPort))
 	rolloutWorkqueue := workqueue.NewNamedRateLimitingQueue(queue.DefaultArgoRolloutsRateLimiter(), "Rollouts")
@@ -307,21 +315,16 @@ func NewManager(
 
 	refResolver := rollout.NewInformerBasedWorkloadRefResolver(namespace, dynamicclientset, discoveryClient, argoprojclientset, rolloutsInformer.Informer())
 	apiFactory := notificationapi.NewFactory(record.NewAPIFactorySettings(analysisRunInformer), defaults.Namespace(), notificationSecretInformerFactory.Core().V1().Secrets().Informer(), notificationConfigMapInformerFactory.Core().V1().ConfigMaps().Informer())
-	recorder := record.NewEventRecorder(kubeclientset, metrics.MetricRolloutEventsTotal, metrics.MetricNotificationFailedTotal, metrics.MetricNotificationSuccessTotal, metrics.MetricNotificationSend, apiFactory)
-	notificationsController := notificationcontroller.NewControllerWithNamespaceSupport(dynamicclientset.Resource(v1alpha1.RolloutGVR), rolloutsInformer.Informer(), apiFactory,
-		notificationcontroller.WithToUnstructured(func(obj metav1.Object) (*unstructured.Unstructured, error) {
-			data, err := json.Marshal(obj)
-			if err != nil {
-				return nil, err
-			}
-			res := &unstructured.Unstructured{}
-			err = json.Unmarshal(data, res)
-			if err != nil {
-				return nil, err
-			}
-			return res, nil
-		}),
-	)
+	recorder := record.NewEventRecorder(kubeclientset, metrics.MetricRolloutEventsTotal, metrics.MetricNotificationFailedTotal, metrics.MetricNotificationSuccessTotal, metrics.MetricNotificationSend, apiFactory, selfServiceNotificationEnabled)
+	toUnstructured := notificationcontroller.WithToUnstructured(objectToUnstructured)
+	// The namespace-support controller reads per-namespace configs; that only makes sense with
+	// self-service notifications. Without it a single config is used, and the namespace variant
+	// logs spurious "trigger ... is not configured" errors for triggers it can't see.
+	newNotificationController := notificationcontroller.NewController
+	if selfServiceNotificationEnabled {
+		newNotificationController = notificationcontroller.NewControllerWithNamespaceSupport
+	}
+	notificationsController := newNotificationController(dynamicclientset.Resource(v1alpha1.RolloutGVR), rolloutsInformer.Informer(), apiFactory, toUnstructured)
 
 	rolloutController := rollout.NewController(rollout.ControllerConfig{
 		Namespace:                       namespace,
@@ -368,14 +371,17 @@ func NewManager(
 	})
 
 	analysisController := analysis.NewController(analysis.ControllerConfig{
-		KubeClientSet:        kubeclientset,
-		ArgoProjClientset:    argoprojclientset,
-		AnalysisRunInformer:  analysisRunInformer,
-		JobInformer:          jobInformer,
-		ResyncPeriod:         resyncPeriod,
-		AnalysisRunWorkQueue: analysisRunWorkqueue,
-		MetricsServer:        metricsServer,
-		Recorder:             recorder,
+		KubeClientSet:                 kubeclientset,
+		ArgoProjClientset:             argoprojclientset,
+		AnalysisRunInformer:           analysisRunInformer,
+		JobInformer:                   jobInformer,
+		JobPodsInformer:               jobPodsInformer,
+		ResyncPeriod:                  resyncPeriod,
+		AnalysisRunWorkQueue:          analysisRunWorkqueue,
+		MetricsServer:                 metricsServer,
+		Recorder:                      recorder,
+		AnalysisSharedSecretNamespace: analysisSharedSecretNamespace,
+		SharedSecretMode:              analysisSharedSecretMode,
 	})
 
 	serviceController := service.NewController(service.ControllerConfig{
@@ -411,6 +417,7 @@ func NewManager(
 		serviceSynced:                        servicesInformer.Informer().HasSynced,
 		ingressSynced:                        ingressWrap.HasSynced,
 		jobSynced:                            jobInformer.Informer().HasSynced,
+		jobPodsSynced:                        jobPodsInformer.Informer().HasSynced,
 		experimentSynced:                     experimentsInformer.Informer().HasSynced,
 		analysisRunSynced:                    analysisRunInformer.Informer().HasSynced,
 		analysisTemplateSynced:               analysisTemplateInformer.Informer().HasSynced,
@@ -431,12 +438,14 @@ func NewManager(
 		notificationsController:              notificationsController,
 		refResolver:                          refResolver,
 		namespace:                            namespace,
+		instanceID:                           instanceID,
 		kubeClientSet:                        kubeclientset,
 		dynamicInformerFactory:               dynamicInformerFactory,
 		clusterDynamicInformerFactory:        clusterDynamicInformerFactory,
 		istioDynamicInformerFactory:          istioDynamicInformerFactory,
 		namespaced:                           namespaced,
 		kubeInformerFactory:                  kubeInformerFactory,
+		replicaSetInformerFactory:            replicaSetInformerFactory,
 		jobInformerFactory:                   jobInformerFactory,
 		istioPrimaryDynamicClient:            istioPrimaryDynamicClient,
 		notificationConfigMapInformerFactory: notificationConfigMapInformerFactory,
@@ -456,10 +465,29 @@ func NewManager(
 	return cm
 }
 
+// objectToUnstructured is the notifications-engine `WithToUnstructured` opt: it converts a typed
+// metav1.Object into *unstructured.Unstructured via a JSON round-trip.
+func objectToUnstructured(obj metav1.Object) (*unstructured.Unstructured, error) {
+	data, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	res := &unstructured.Unstructured{}
+	if err := json.Unmarshal(data, res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // Run will sync informer caches and start controllers. It will block until stopCh
 // is closed, at which point it will shutdown the workqueue and wait for
 // controllers to finish processing their current work items.
-func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness int, electOpts *LeaderElectionOptions) error {
+// The optional onStartedLeading hook is invoked with
+// the leader context once this instance becomes the leader (or immediately, in single-instance
+// mode). It lets callers start auxiliary controllers — e.g. the RolloutPlugin controller-runtime
+// manager — only on the pod that won leadership, so they share the same lease rather than running
+// on every replica. The hook may be nil.
+func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness int, electOpts *LeaderElectionOptions, onStartedLeading func(leaderCtx context.Context)) error {
 	defer runtime.HandleCrash()
 	defer func() {
 		log.Infof("Exiting Main Run function")
@@ -482,7 +510,7 @@ func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadines
 
 	if !electOpts.LeaderElect {
 		log.Info("Leader election is turned off. Running in single-instance mode")
-		go c.startLeading(ctx, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness)
+		go c.startLeading(ctx, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness, onStartedLeading)
 		<-ctx.Done()
 	} else {
 		// id used to distinguish between multiple controller manager instances
@@ -498,9 +526,12 @@ func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadines
 		// add a uniquifier so that two processes on the same host don't accidentally both become active
 		id = id + "_" + string(uuid.NewUUID())
 		log.Infof("Leaderelection get id %s", id)
+
+		lockName := leaseLockName(c.instanceID)
+		log.Infof("Using leader election lease lock name %s", lockName)
 		leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
 			Lock: &resourcelock.LeaseLock{
-				LeaseMeta: metav1.ObjectMeta{Name: defaultLeaderElectionLeaseLockName, Namespace: electOpts.LeaderElectionNamespace}, Client: c.kubeClientSet.CoordinationV1(),
+				LeaseMeta: metav1.ObjectMeta{Name: lockName, Namespace: electOpts.LeaderElectionNamespace}, Client: c.kubeClientSet.CoordinationV1(),
 				LockConfig: resourcelock.ResourceLockConfig{Identity: id},
 			},
 			ReleaseOnCancel: false, // We can not set this to true because our context is sent on sig which means our code
@@ -511,7 +542,7 @@ func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadines
 			Callbacks: leaderelection.LeaderCallbacks{
 				OnStartedLeading: func(ctx context.Context) {
 					log.Infof("I am the new leader: %s", id)
-					c.startLeading(ctx, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness)
+					c.startLeading(ctx, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness, onStartedLeading)
 				},
 				OnStoppedLeading: func() {
 					log.Infof("OnStoppedLeading called, shutting down: %s, context err: %s", id, ctx.Err())
@@ -544,7 +575,7 @@ func (c *Manager) Run(ctx context.Context, rolloutThreadiness, serviceThreadines
 	return nil
 }
 
-func (c *Manager) startLeading(ctx context.Context, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness int) {
+func (c *Manager) startLeading(ctx context.Context, rolloutThreadiness, serviceThreadiness, ingressThreadiness, experimentThreadiness, analysisThreadiness int, onStartedLeading func(leaderCtx context.Context)) {
 	defer runtime.HandleCrash()
 	// Start the informer factories to begin populating the informer caches
 	log.Info("Starting Controllers")
@@ -556,12 +587,15 @@ func (c *Manager) startLeading(ctx context.Context, rolloutThreadiness, serviceT
 		c.clusterDynamicInformerFactory.Start(ctx.Done())
 	}
 	c.kubeInformerFactory.Start(ctx.Done())
+	if c.replicaSetInformerFactory != nil {
+		c.replicaSetInformerFactory.Start(ctx.Done())
+	}
 
 	c.jobInformerFactory.Start(ctx.Done())
 
 	if c.onlyAnalysisMode {
 		log.Info("Waiting for controller's informer caches to sync")
-		if ok := cache.WaitForCacheSync(ctx.Done(), c.analysisRunSynced, c.analysisTemplateSynced, c.jobSynced); !ok {
+		if ok := cache.WaitForCacheSync(ctx.Done(), c.analysisRunSynced, c.analysisTemplateSynced, c.jobSynced, c.jobPodsSynced); !ok {
 			log.Fatalf("failed to wait for caches to sync, exiting")
 		}
 		// only wait for cluster scoped informers to sync if we are running in cluster-wide mode
@@ -590,7 +624,7 @@ func (c *Manager) startLeading(ctx context.Context, rolloutThreadiness, serviceT
 
 		// Wait for the caches to be synced before starting workers
 		log.Info("Waiting for controller's informer caches to sync")
-		if ok := cache.WaitForCacheSync(ctx.Done(), c.serviceSynced, c.ingressSynced, c.jobSynced, c.rolloutSynced, c.experimentSynced, c.analysisRunSynced, c.analysisTemplateSynced, c.replicasSetSynced, c.configMapSynced, c.secretSynced); !ok {
+		if ok := cache.WaitForCacheSync(ctx.Done(), c.serviceSynced, c.ingressSynced, c.jobSynced, c.jobPodsSynced, c.rolloutSynced, c.experimentSynced, c.analysisRunSynced, c.analysisTemplateSynced, c.replicasSetSynced, c.configMapSynced, c.secretSynced); !ok {
 			log.Fatalf("failed to wait for caches to sync, exiting")
 		}
 		// only wait for cluster scoped informers to sync if we are running in cluster-wide mode
@@ -633,4 +667,11 @@ func (c *Manager) startLeading(ctx context.Context, rolloutThreadiness, serviceT
 
 	}
 	log.Info("Started controller")
+
+	// Now that this instance is leading, start any auxiliary controllers (e.g. the
+	// RolloutPlugin controller-runtime manager) so they run only on the leader. ctx is the
+	// leader context, so they shut down when leadership is lost along with the controllers above.
+	if onStartedLeading != nil {
+		onStartedLeading(ctx)
+	}
 }

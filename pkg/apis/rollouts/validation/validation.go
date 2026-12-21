@@ -3,6 +3,7 @@ package validation
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"k8s.io/kubernetes/pkg/apis/core"
 	corev1defaults "k8s.io/kubernetes/pkg/apis/core/v1"
 	apivalidation "k8s.io/kubernetes/pkg/apis/core/validation"
+	"k8s.io/kubernetes/pkg/capabilities"
 	"k8s.io/kubernetes/pkg/fieldpath"
 
 	"github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
@@ -30,6 +32,8 @@ const (
 	MissingFieldMessage = "Rollout has missing field '%s'"
 	// InvalidSetWeightMessage indicates the setweight value needs to be between 0 and max weight
 	InvalidSetWeightMessage = "SetWeight needs to be between 0 and %d"
+	// InvalidMaxTrafficWeightMessage indicates the maxTrafficWeight value is not a usable total weight
+	InvalidMaxTrafficWeightMessage = "MaxTrafficWeight needs to be greater than 0"
 	// InvalidCanaryExperimentTemplateWeightWithoutTrafficRouting indicates experiment weight cannot be set without trafficRouting
 	InvalidCanaryExperimentTemplateWeightWithoutTrafficRouting = "Experiment template weight cannot be set unless TrafficRouting is enabled"
 	// InvalidSetCanaryScaleTrafficPolicy indicates that TrafficRouting, required for SetCanaryScale, is missing
@@ -64,7 +68,7 @@ const (
 	ScaleDownLimitLargerThanRevisionLimit = "This rollout's revision history limit can not be smaller than the rollout's scale down limit"
 	// InvalidTrafficRoutingMessage indicates that both canary and stable service must be set to use Traffic Routing
 	InvalidTrafficRoutingMessage = "Canary service and Stable service must to be set to use Traffic Routing"
-	// InvalidAnalysisArgsMessage indicates that arguments provided in analysis steps are refrencing un-supported metadatafield.
+	// InvalidAnalysisArgsMessage indicates that arguments provided in analysis steps are referencing un-supported metadatafield.
 	//supported fields are "metadata.annotations", "metadata.labels", "metadata.name", "metadata.namespace", "metadata.uid"
 	InvalidAnalysisArgsMessage = "Analyses arguments must refer to valid object metadata supported by downwardAPI"
 	// InvalidCanaryScaleDownDelay indicates that canary.scaleDownDelaySeconds cannot be used
@@ -81,11 +85,14 @@ const (
 	DuplicatedPingPongServicesMessage = "This rollout uses the same service for the ping and pong services, but two different services are required."
 	// MissedAlbRootServiceMessage indicates that the rollout with ALB TrafficRouting and ping pong feature enabled must have root service provided
 	MissedAlbRootServiceMessage = "Root service field is required for the configuration with ALB and ping-pong feature enabled"
-	// PingPongWithRouterOnlyMessage At this moment ping-pong feature works with the ALB traffic routing only
-	PingPongWithRouterOnlyMessage = "Ping-pong feature works with the ALB and Istio traffic routers only"
+	// PingPongWithRouterOnlyMessage At this moment ping-pong feature works with the ALB, Istio, and plugin-based traffic routers only
+	PingPongWithRouterOnlyMessage = "Ping-pong feature works with the ALB, Istio, and plugin-based traffic routers only"
 	// InvalideStepRouteNameNotFoundInManagedRoutes A step has been configured that requires managedRoutes and the route name
 	// is missing from managedRoutes
 	InvalideStepRouteNameNotFoundInManagedRoutes = "Steps define a route that does not exist in spec.strategy.canary.trafficRouting.managedRoutes"
+	// DuplicateEphemeralMetadataWarning indicates that a label/annotation is defined both in the pod template and in ephemeral metadata.
+	// TODO: turn this into a validation error in a future version
+	DuplicateEphemeralMetadataWarning = "Rollout %q defines %s %q in both spec.template.metadata.%s and %s.%s. Overriding pod template metadata with ephemeral metadata is deprecated and will be prohibited in a future version of Argo Rollouts. Define it in only one place."
 )
 
 // allowAllPodValidationOptions allows all pod options to be true for the purposes of rollout pod
@@ -98,10 +105,62 @@ var allowAllPodValidationOptions = apivalidation.PodValidationOptions{
 	AllowIndivisibleHugePagesValues: true,
 }
 
+// allowPrivilegedCapabilities mirrors what kube-apiserver sets at startup so
+// that the upstream pod-spec validator we reuse below sees the rollout's pod
+// spec as-is and can correctly evaluate cross-field rules such as
+// "Bidirectional mountPropagation requires privileged container". It is
+// applied via capabilities.Initialize() right before invoking the validator;
+// capabilities.Initialize uses sync.Once internally, so subsequent calls are
+// safe no-ops. Replaces the previous workaround that stripped Privileged from
+// each container before validation, which broke other cross-field rules.
+// See https://github.com/argoproj/argo-rollouts/issues/796 (original) and
+// https://github.com/argoproj/argo-rollouts/issues/3130 (Bidirectional mounts).
+var allowPrivilegedCapabilities = capabilities.Capabilities{
+	AllowPrivileged: true,
+	PrivilegedSources: capabilities.PrivilegedSources{
+		HostNetworkSources: []string{},
+		HostPIDSources:     []string{},
+		HostIPCSources:     []string{},
+	},
+}
+
 func ValidateRollout(rollout *v1alpha1.Rollout) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, ValidateRolloutSpec(rollout, field.NewPath("spec"))...)
 	return allErrs
+}
+
+// GetRolloutWarnings returns non-blocking warnings about the rollout spec.
+// Currently it reports labels/annotations that are defined both in the pod template and in ephemeral metadata.
+func GetRolloutWarnings(rollout *v1alpha1.Rollout) []string {
+	var warnings []string
+	check := func(path string, md *v1alpha1.PodTemplateMetadata) {
+		if md == nil {
+			return
+		}
+		warnings = append(warnings, duplicateKeyWarnings(rollout.Name, "label", "labels", path, rollout.Spec.Template.Labels, md.Labels)...)
+		warnings = append(warnings, duplicateKeyWarnings(rollout.Name, "annotation", "annotations", path, rollout.Spec.Template.Annotations, md.Annotations)...)
+	}
+	if canary := rollout.Spec.Strategy.Canary; canary != nil {
+		check("spec.strategy.canary.canaryMetadata", canary.CanaryMetadata)
+		check("spec.strategy.canary.stableMetadata", canary.StableMetadata)
+	}
+	if blueGreen := rollout.Spec.Strategy.BlueGreen; blueGreen != nil {
+		check("spec.strategy.blueGreen.previewMetadata", blueGreen.PreviewMetadata)
+		check("spec.strategy.blueGreen.activeMetadata", blueGreen.ActiveMetadata)
+	}
+	return warnings
+}
+
+func duplicateKeyWarnings(rolloutName, kind, field, path string, template, ephemeral map[string]string) []string {
+	var warnings []string
+	for key := range ephemeral {
+		if _, ok := template[key]; ok {
+			warnings = append(warnings, fmt.Sprintf(DuplicateEphemeralMetadataWarning, rolloutName, kind, key, field, path, field))
+		}
+	}
+	slices.Sort(warnings)
+	return warnings
 }
 
 // ValidateRolloutSpec checks for a valid spec otherwise returns a list of errors.
@@ -157,10 +216,10 @@ func ValidateRolloutSpec(rollout *v1alpha1.Rollout, fldPath *field.Path) field.E
 			return allErrs
 		}
 		template.ObjectMeta = spec.Template.ObjectMeta
-		removeSecurityContextPrivileged(&template)
 
 		// Skip validating empty template for rollout resolved from ref
 		if rollout.Spec.TemplateResolvedFromRef || spec.WorkloadRef == nil {
+			capabilities.Initialize(allowPrivilegedCapabilities)
 			allErrs = append(allErrs, validation.ValidatePodTemplateSpecForReplicaSet(&template, selector, replicas, fldPath.Child("template"), allowAllPodValidationOptions)...)
 		}
 	}
@@ -178,23 +237,6 @@ func ValidateRolloutSpec(rollout *v1alpha1.Rollout, fldPath *field.Path) field.E
 	allErrs = append(allErrs, ValidateRolloutStrategy(rollout, fldPath.Child("strategy"))...)
 
 	return allErrs
-}
-
-// removeSecurityContextPrivileged removes the privileged value on containers for the purposes of
-// validation. This is necessary because the k8s ValidateSecurityContext library which we reuse,
-// calls k8s.io/kubernetes/pkg/capabilities.Get(), which determines the security capabilities at a
-// global level. We don't want to call capabilities.Setup(), because it affects it as a global
-// level, so instead we remove the privileged setting on any containers so validation ignores it.
-// See https://github.com/argoproj/argo-rollouts/issues/796
-func removeSecurityContextPrivileged(template *core.PodTemplateSpec) {
-	for _, ctrList := range [][]core.Container{template.Spec.Containers, template.Spec.InitContainers} {
-		for i, ctr := range ctrList {
-			if ctr.SecurityContext != nil && ctr.SecurityContext.Privileged != nil && *ctr.SecurityContext.Privileged {
-				ctr.SecurityContext.Privileged = nil
-				ctrList[i] = ctr
-			}
-		}
-	}
 }
 
 func ValidateRolloutStrategy(rollout *v1alpha1.Rollout, fldPath *field.Path) field.ErrorList {
@@ -265,7 +307,7 @@ func ValidateRolloutStrategyCanary(rollout *v1alpha1.Rollout, fldPath *field.Pat
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("stableService"), canary.StableService, DuplicatedServicesCanaryMessage))
 	}
 	if canary.PingPong != nil {
-		if canary.TrafficRouting != nil && canary.TrafficRouting.ALB == nil && canary.TrafficRouting.Istio == nil {
+		if canary.TrafficRouting != nil && canary.TrafficRouting.ALB == nil && canary.TrafficRouting.Istio == nil && len(canary.TrafficRouting.Plugins) == 0 {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("trafficRouting").Child("alb"), canary.TrafficRouting.ALB, PingPongWithRouterOnlyMessage))
 		}
 		if canary.PingPong.PingService == "" {
@@ -305,6 +347,11 @@ func ValidateRolloutStrategyCanary(rollout *v1alpha1.Rollout, fldPath *field.Pat
 		if canary.TrafficRouting.MaxTrafficWeight != nil {
 			if canary.TrafficRouting.Nginx == nil && len(canary.TrafficRouting.Plugins) == 0 {
 				allErrs = append(allErrs, field.Invalid(fldPath.Child("trafficRouting").Child("maxTrafficWeight"), canary.TrafficRouting.MaxTrafficWeight, InvalidCanaryMaxWeightOnlySupportInNginxAndPlugins))
+			}
+			// The total weight divides the replica counts derived from the
+			// traffic weights, so it cannot be zero or negative.
+			if *canary.TrafficRouting.MaxTrafficWeight < 1 {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("trafficRouting").Child("maxTrafficWeight"), *canary.TrafficRouting.MaxTrafficWeight, InvalidMaxTrafficWeightMessage))
 			}
 		}
 	}
@@ -487,7 +534,7 @@ func getIntOrPercentValue(intOrStringValue intstr.IntOrString) int {
 
 func hasMultipleStepsType(s v1alpha1.CanaryStep, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
-	oneOf := make([]bool, 3)
+	oneOf := make([]bool, 0, 3)
 	oneOf = append(oneOf, s.SetWeight != nil)
 	oneOf = append(oneOf, s.Pause != nil)
 	oneOf = append(oneOf, s.Experiment != nil)

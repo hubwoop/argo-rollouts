@@ -3,6 +3,7 @@ package validation
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,6 +87,60 @@ func TestValidateRollout(t *testing.T) {
 		}
 		allErrs := ValidateRollout(ro)
 		assert.Empty(t, allErrs)
+	})
+
+	// Regression test for https://github.com/argoproj/argo-rollouts/issues/3130:
+	// a privileged container with a Bidirectional mountPropagation must validate
+	// the same way it does in a Deployment.
+	t.Run("privileged container with bidirectional mount propagation", func(t *testing.T) {
+		ro := ro.DeepCopy()
+		bidirectional := corev1.MountPropagationBidirectional
+		ro.Spec.Template.Spec.Volumes = []corev1.Volume{{
+			Name: "a-dir-to-mount",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		}}
+		ro.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+			Privileged: ptr.To[bool](true),
+		}
+		ro.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+			Name:             "a-dir-to-mount",
+			MountPath:        "/tmp",
+			MountPropagation: &bidirectional,
+		}}
+		allErrs := ValidateRollout(ro)
+		assert.Empty(t, allErrs)
+	})
+
+	// Negative counterpart of the test above: a non-privileged container with
+	// Bidirectional mountPropagation must still be rejected, matching the
+	// kube-apiserver behaviour for Deployments. Guards against accidentally
+	// weakening the upstream cross-field rule.
+	t.Run("non-privileged container with bidirectional mount propagation is rejected", func(t *testing.T) {
+		ro := ro.DeepCopy()
+		bidirectional := corev1.MountPropagationBidirectional
+		ro.Spec.Template.Spec.Volumes = []corev1.Volume{{
+			Name: "a-dir-to-mount",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		}}
+		ro.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+			Name:             "a-dir-to-mount",
+			MountPath:        "/tmp",
+			MountPropagation: &bidirectional,
+		}}
+		allErrs := ValidateRollout(ro)
+		assert.NotEmpty(t, allErrs)
+		found := false
+		for _, e := range allErrs {
+			if strings.Contains(e.Error(), "Bidirectional mount propagation") {
+				found = true
+				break
+			}
+		}
+		assert.True(t, found, "expected Bidirectional mount propagation error, got: %v", allErrs)
 	})
 
 }
@@ -386,6 +441,19 @@ func TestValidateRolloutStrategyCanary(t *testing.T) {
 		assert.Equal(t, PingPongWithRouterOnlyMessage, allErrs[0].Detail)
 	})
 
+	t.Run("ping-pong feature with plugin-based traffic routing is valid", func(t *testing.T) {
+		validRo := ro.DeepCopy()
+		validRo.Spec.Strategy.Canary.Steps[0].SetWeight = ptr.To[int32](10)
+		validRo.Spec.Strategy.Canary.PingPong = &v1alpha1.PingPongSpec{PingService: "ping", PongService: "pong"}
+		validRo.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{
+			Plugins: map[string]json.RawMessage{
+				"my-org/my-plugin": []byte(`{}`),
+			},
+		}
+		allErrs := ValidateRolloutStrategyCanary(validRo, field.NewPath(""))
+		assert.Empty(t, allErrs)
+	})
+
 	t.Run("invalid traffic routing", func(t *testing.T) {
 		invalidRo := ro.DeepCopy()
 		invalidRo.Spec.Strategy.Canary.CanaryService = ""
@@ -413,6 +481,18 @@ func TestValidateRolloutStrategyCanary(t *testing.T) {
 		invalidRo.Spec.Strategy.Canary.Steps[0].SetWeight = &setWeight
 		allErrs := ValidateRolloutStrategyCanary(invalidRo, field.NewPath(""))
 		assert.Equal(t, fmt.Sprintf(InvalidSetWeightMessage, 100), allErrs[0].Detail)
+	})
+
+	t.Run("invalid max traffic weight value", func(t *testing.T) {
+		for _, maxTrafficWeight := range []int32{0, -1} {
+			invalidRo := ro.DeepCopy()
+			invalidRo.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{
+				Nginx:            &v1alpha1.NginxTrafficRouting{StableIngress: "some-ingress"},
+				MaxTrafficWeight: &maxTrafficWeight,
+			}
+			allErrs := ValidateRolloutStrategyCanary(invalidRo, field.NewPath(""))
+			assert.Equal(t, InvalidMaxTrafficWeightMessage, allErrs[0].Detail)
+		}
 	})
 
 	t.Run("only nginx/plugins support max weight value", func(t *testing.T) {
@@ -1165,4 +1245,109 @@ func TestCanaryExperimentStepWithWeight(t *testing.T) {
 		allErrs := ValidateRolloutStrategyCanary(invalidRo, field.NewPath(""))
 		assert.Equal(t, 0, len(allErrs))
 	})
+}
+
+func TestGetRolloutWarnings(t *testing.T) {
+	newRollout := func(labels, annotations map[string]string) *v1alpha1.Rollout {
+		return &v1alpha1.Rollout{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-rollout"},
+			Spec: v1alpha1.RolloutSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations},
+				},
+			},
+		}
+	}
+	canary := func(canaryMd, stableMd *v1alpha1.PodTemplateMetadata) v1alpha1.RolloutStrategy {
+		return v1alpha1.RolloutStrategy{Canary: &v1alpha1.CanaryStrategy{CanaryMetadata: canaryMd, StableMetadata: stableMd}}
+	}
+	blueGreen := func(previewMd, activeMd *v1alpha1.PodTemplateMetadata) v1alpha1.RolloutStrategy {
+		return v1alpha1.RolloutStrategy{BlueGreen: &v1alpha1.BlueGreenStrategy{PreviewMetadata: previewMd, ActiveMetadata: activeMd}}
+	}
+	labels := func(kv ...string) *v1alpha1.PodTemplateMetadata {
+		md := &v1alpha1.PodTemplateMetadata{Labels: map[string]string{}}
+		for i := 0; i < len(kv); i += 2 {
+			md.Labels[kv[i]] = kv[i+1]
+		}
+		return md
+	}
+
+	tests := []struct {
+		name        string
+		labels      map[string]string
+		annotations map[string]string
+		strategy    v1alpha1.RolloutStrategy
+		expected    []string
+	}{
+		{
+			name:     "no ephemeral metadata",
+			labels:   map[string]string{"app": "foo"},
+			strategy: canary(nil, nil),
+			expected: nil,
+		},
+		{
+			name:     "canary stableMetadata label overrides template label",
+			labels:   map[string]string{"app": "foo", "role": "stable"},
+			strategy: canary(nil, labels("role", "stable")),
+			expected: []string{
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "role", "labels", "spec.strategy.canary.stableMetadata", "labels"),
+			},
+		},
+		{
+			name:        "canary canaryMetadata annotation overrides template annotation",
+			annotations: map[string]string{"note": "base"},
+			strategy:    canary(&v1alpha1.PodTemplateMetadata{Annotations: map[string]string{"note": "canary"}}, nil),
+			expected: []string{
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "annotation", "note", "annotations", "spec.strategy.canary.canaryMetadata", "annotations"),
+			},
+		},
+		{
+			name:     "blueGreen preview and active metadata override template label",
+			labels:   map[string]string{"role": "base"},
+			strategy: blueGreen(labels("role", "preview"), labels("role", "active")),
+			expected: []string{
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "role", "labels", "spec.strategy.blueGreen.previewMetadata", "labels"),
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "role", "labels", "spec.strategy.blueGreen.activeMetadata", "labels"),
+			},
+		},
+		{
+			name:     "different keys",
+			labels:   map[string]string{"app": "foo"},
+			strategy: canary(labels("role", "canary"), labels("role", "stable")),
+			expected: nil,
+		},
+		{
+			name:        "same key as label in one place and annotation in the other",
+			annotations: map[string]string{"role": "base"},
+			strategy:    canary(labels("role", "canary"), nil),
+			expected:    nil,
+		},
+		{
+			name:     "issue 4755 example",
+			labels:   map[string]string{"test": "test"},
+			strategy: canary(labels("test", "canary"), labels("test", "stable")),
+			expected: []string{
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "test", "labels", "spec.strategy.canary.canaryMetadata", "labels"),
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "test", "labels", "spec.strategy.canary.stableMetadata", "labels"),
+			},
+		},
+		{
+			name:     "multiple keys are reported in sorted order",
+			labels:   map[string]string{"c": "1", "a": "1", "b": "1"},
+			strategy: canary(nil, labels("c", "2", "a", "2", "b", "2")),
+			expected: []string{
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "a", "labels", "spec.strategy.canary.stableMetadata", "labels"),
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "b", "labels", "spec.strategy.canary.stableMetadata", "labels"),
+				fmt.Sprintf(DuplicateEphemeralMetadataWarning, "my-rollout", "label", "c", "labels", "spec.strategy.canary.stableMetadata", "labels"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ro := newRollout(tt.labels, tt.annotations)
+			ro.Spec.Strategy = tt.strategy
+			assert.Equal(t, tt.expected, GetRolloutWarnings(ro))
+		})
+	}
 }

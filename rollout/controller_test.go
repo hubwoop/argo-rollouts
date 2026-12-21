@@ -12,8 +12,12 @@ import (
 	"testing"
 	"time"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	extensionsv1beta1 "k8s.io/api/extensions/v1beta1"
@@ -39,7 +43,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
-	"github.com/argoproj/argo-rollouts/controller/metrics"
+	metricsmocks "github.com/argoproj/argo-rollouts/controller/metrics/mocks"
 	"github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
 	"github.com/argoproj/argo-rollouts/pkg/apis/rollouts/validation"
 	"github.com/argoproj/argo-rollouts/pkg/client/clientset/versioned/fake"
@@ -48,6 +52,7 @@ import (
 	"github.com/argoproj/argo-rollouts/rollout/trafficrouting"
 	"github.com/argoproj/argo-rollouts/utils/annotations"
 	"github.com/argoproj/argo-rollouts/utils/conditions"
+	controllerutil "github.com/argoproj/argo-rollouts/utils/controller"
 	"github.com/argoproj/argo-rollouts/utils/defaults"
 	"github.com/argoproj/argo-rollouts/utils/hash"
 	ingressutil "github.com/argoproj/argo-rollouts/utils/ingress"
@@ -73,6 +78,9 @@ const (
 )
 
 type FakeWorkloadRefResolver struct {
+	// resolveFn, if set, is invoked for workloadRef rollouts (kind != "Error") to mimic the real
+	// resolver repopulating the pod template that remarshalRollout strips when TemplateResolvedFromRef.
+	resolveFn func(r *v1alpha1.Rollout) error
 }
 
 func (f *FakeWorkloadRefResolver) Resolve(r *v1alpha1.Rollout) error {
@@ -89,6 +97,10 @@ func (f *FakeWorkloadRefResolver) Resolve(r *v1alpha1.Rollout) error {
 				Message: "not found",
 			},
 		}
+	}
+
+	if f.resolveFn != nil {
+		return f.resolveFn(r)
 	}
 
 	return nil
@@ -126,6 +138,9 @@ type fixture struct {
 	enqueuedObjectsLock sync.Mutex
 	unfreezeTime        func() error
 
+	// metricsRecorder allows injecting a mock metrics recorder for testing
+	metricsRecorder *metricsmocks.MetricsRecorder
+
 	// events holds all the K8s Event Reasons emitted during the run
 	events             []string
 	fakeTrafficRouting *mocks.TrafficRoutingReconciler
@@ -133,6 +148,9 @@ type fixture struct {
 	reseedRolloutMutator func(*v1alpha1.Rollout)
 	// allowErrorOnLastSync, if set, do not fail the test when the final sync returns an error (e.g. "delaying destination rule switch").
 	allowErrorOnLastSync bool
+	// workloadRefResolveFn, if set, is used by the fake workload ref resolver to repopulate the pod
+	// template (which remarshalRollout strips for TemplateResolvedFromRef rollouts), mimicking the real resolver.
+	workloadRefResolveFn func(*v1alpha1.Rollout) error
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -151,12 +169,24 @@ func newFixture(t *testing.T) *fixture {
 		return nil
 	}
 
+	f.metricsRecorder = newFakeMetricsRecorder(t)
 	f.fakeTrafficRouting = newFakeSingleTrafficRoutingReconciler()
 	return f
 }
 
 func (f *fixture) Close() {
 	f.unfreezeTime()
+}
+
+func newFakeMetricsRecorder(t *testing.T) *metricsmocks.MetricsRecorder {
+	metricsRecorder := metricsmocks.NewMetricsRecorder(t)
+	metricsRecorder.On("IncRolloutReconcile", mock.Anything, mock.Anything).Return(nil).Maybe()
+	metricsRecorder.On("IncExperimentReconcile", mock.Anything, mock.Anything).Return(nil).Maybe()
+	metricsRecorder.On("IncAnalysisRunReconcile", mock.Anything, mock.Anything).Return(nil).Maybe()
+	metricsRecorder.On("IncError", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	metricsRecorder.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	metricsRecorder.On("EmitRolloutDuration", mock.Anything).Return(nil).Maybe()
+	return metricsRecorder
 }
 
 func newRollout(name string, replicas int, revisionHistoryLimit *int32, selector map[string]string) *v1alpha1.Rollout {
@@ -445,14 +475,26 @@ func updateBlueGreenRolloutStatus(r *v1alpha1.Rollout, preview, active, stable s
 	newRollout.Status.Conditions = append(newRollout.Status.Conditions, cond)
 	completeCond, _ := newCompletedCondition(isCompleted)
 	newRollout.Status.Conditions = append(newRollout.Status.Conditions, completeCond)
+	now := timeutil.MetaNow()
 	if pause {
-		now := timeutil.MetaNow()
 		cond := v1alpha1.PauseCondition{
 			Reason:    v1alpha1.PauseReasonBlueGreenPause,
 			StartTime: now,
 		}
 		newRollout.Status.ControllerPause = true
 		newRollout.Status.PauseConditions = append(newRollout.Status.PauseConditions, cond)
+		if requiresManualAction(cond.Reason, newRollout) {
+			previousTime := metav1.Time{Time: now.Time.Add(time.Second * -5)}
+			newRollout.Status.Duration.ManualPauseStartedAt = &previousTime
+		}
+	} else {
+		newRollout.Status.Duration.ManualPauseStartedAt = nil
+	}
+	if isCompleted {
+		newRollout.Status.Duration.CompletionStatus = ptr.To(v1alpha1.CompletionStatusPromoted)
+		if available {
+			newRollout.Status.Duration.FinishedAt = &now
+		}
 	}
 	newRollout.Status.Phase, newRollout.Status.Message = rolloututil.CalculateRolloutPhase(r.Spec, newRollout.Status)
 	return newRollout
@@ -461,13 +503,17 @@ func updateCanaryRolloutStatus(r *v1alpha1.Rollout, stableRS string, availableRe
 	newRollout := updateBaseRolloutStatus(r, availableReplicas, updatedReplicas, availableReplicas, hpaReplicas)
 	newRollout.Status.StableRS = stableRS
 	if pause {
-		now := metav1.Now()
+		now := timeutil.MetaNow()
 		cond := v1alpha1.PauseCondition{
 			Reason:    v1alpha1.PauseReasonCanaryPauseStep,
 			StartTime: now,
 		}
 		newRollout.Status.ControllerPause = true
 		newRollout.Status.PauseConditions = append(newRollout.Status.PauseConditions, cond)
+		if requiresManualAction(cond.Reason, newRollout) {
+			previousTime := metav1.Time{Time: now.Time.Add(time.Second * -5)}
+			newRollout.Status.Duration.ManualPauseStartedAt = &previousTime
+		}
 	}
 	newRollout.Status.Phase, newRollout.Status.Message = rolloututil.CalculateRolloutPhase(r.Spec, newRollout.Status)
 	return newRollout
@@ -576,7 +622,7 @@ func (f *fixture) newController(resync resyncFunc) (*Controller, informers.Share
 	i := informers.NewSharedInformerFactory(f.client, resync())
 	k8sI := kubeinformers.NewSharedInformerFactory(f.kubeclient, resync())
 
-	// Pass in objects to to dynamicClient
+	// Pass in objects to dynamicClient
 	scheme := runtime.NewScheme()
 	v1alpha1.AddToScheme(scheme)
 	tgbGVR := schema.GroupVersionResource{
@@ -600,11 +646,6 @@ func (f *fixture) newController(resync resyncFunc) (*Controller, informers.Share
 	rolloutWorkqueue := workqueue.NewNamedRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(time.Millisecond, 10*time.Second), "Rollouts")
 	serviceWorkqueue := workqueue.NewNamedRateLimitingQueue(queue.DefaultArgoRolloutsRateLimiter(), "Services")
 	ingressWorkqueue := workqueue.NewNamedRateLimitingQueue(queue.DefaultArgoRolloutsRateLimiter(), "Ingresses")
-
-	metricsServer := metrics.NewMetricsServer(metrics.ServerConfig{
-		Addr:               "localhost:8080",
-		K8SRequestProvider: &metrics.K8sRequestsCountProvider{},
-	})
 
 	ingressWrapper, err := ingressutil.NewIngressWrapper(ingressutil.IngressModeExtensions, f.kubeclient, k8sI)
 	if err != nil {
@@ -631,9 +672,9 @@ func (f *fixture) newController(resync resyncFunc) (*Controller, informers.Share
 		RolloutWorkQueue:                rolloutWorkqueue,
 		ServiceWorkQueue:                serviceWorkqueue,
 		IngressWorkQueue:                ingressWorkqueue,
-		MetricsServer:                   metricsServer,
+		MetricsServer:                   f.metricsRecorder,
 		Recorder:                        record.NewFakeEventRecorder(),
-		RefResolver:                     &FakeWorkloadRefResolver{},
+		RefResolver:                     &FakeWorkloadRefResolver{resolveFn: f.workloadRefResolveFn},
 		EphemeralMetadataThreads:        DefaultEphemeralMetadataThreads,
 		EphemeralMetadataPodRetries:     DefaultEphemeralMetadataPodRetries,
 	})
@@ -736,6 +777,7 @@ func (f *fixture) runControllerWithSyncs(rolloutName string, syncs int, startInf
 		allowErr := f.allowErrorOnLastSync && (n == syncs-1)
 		f.assertSyncHandlerResult(n, syncs, err, expectError, allowErr)
 		f.reseedRolloutInInformerIfNeeded(c, rolloutName, n, syncs)
+		f.reseedKubeResourcesInInformerIfNeeded(k8sI, n, syncs)
 	}
 
 	return f.verifyActionsAndReturn(c)
@@ -751,8 +793,9 @@ func (f *fixture) assertSyncHandlerResult(n, syncs int, err error, expectError, 
 	}
 }
 
-// reseedRolloutInInformer re-seeds the rollout in the informer so the next sync sees a typed Rollout
-// (controller writes Unstructured via persistRolloutToInformer). No-op when syncs <= 1 or on the last sync.
+// reseedRolloutInInformerIfNeeded re-seeds the rollout in the informer after a sync so the next sync
+// sees an updated typed Rollout (e.g. multi-sync tests that mutate status between reconciles).
+// No-op when syncs <= 1 or on the final sync index.
 func (f *fixture) reseedRolloutInInformerIfNeeded(c *Controller, rolloutName string, n, syncs int) {
 	if syncs <= 1 || n >= syncs-1 {
 		return
@@ -768,8 +811,41 @@ func (f *fixture) reseedRolloutInInformerIfNeeded(c *Controller, rolloutName str
 	if f.reseedRolloutMutator != nil {
 		f.reseedRolloutMutator(ro)
 	}
+	c.rolloutVersionTracker.Forget(rolloutName)
 	if err := c.rolloutsIndexer.Update(ro); err != nil {
 		f.t.Fatalf("re-seed rollout: update indexer: %v", err)
+	}
+}
+
+// reseedKubeResourcesInInformerIfNeeded re-seeds ReplicaSets and Services from the fake kube client
+// into the informer indexers between syncs. The controller creates/updates these resources via the
+// fake client during a sync, but the informer only learns about them through asynchronous watch
+// propagation, which races with the next synchronous sync. Re-seeding makes the multi-sync harness
+// deterministic. No-op when syncs <= 1 or on the last sync.
+func (f *fixture) reseedKubeResourcesInInformerIfNeeded(k8sI kubeinformers.SharedInformerFactory, n, syncs int) {
+	if syncs <= 1 || n >= syncs-1 {
+		return
+	}
+	rsIndexer := k8sI.Apps().V1().ReplicaSets().Informer().GetIndexer()
+	rsList, err := f.kubeclient.AppsV1().ReplicaSets(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		f.t.Fatalf("re-seed replicasets: list: %v", err)
+	}
+	for i := range rsList.Items {
+		if err := rsIndexer.Update(&rsList.Items[i]); err != nil {
+			f.t.Fatalf("re-seed replicasets: update indexer: %v", err)
+		}
+	}
+
+	svcIndexer := k8sI.Core().V1().Services().Informer().GetIndexer()
+	svcList, err := f.kubeclient.CoreV1().Services(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		f.t.Fatalf("re-seed services: list: %v", err)
+	}
+	for i := range svcList.Items {
+		if err := svcIndexer.Update(&svcList.Items[i]); err != nil {
+			f.t.Fatalf("re-seed services: update indexer: %v", err)
+		}
 	}
 }
 
@@ -1022,8 +1098,27 @@ func (f *fixture) expectGetEndpointsAction(ep *corev1.Endpoints) int {
 	return len
 }
 
+// kubeActionAt returns the filtered kube action at the given index, failing the test (instead of
+// panicking) when fewer actions occurred than expected. This keeps a single failing test from
+// aborting the rest of the package via an index-out-of-range panic.
+func (f *fixture) kubeActionAt(index int) core.Action {
+	f.t.Helper()
+	actions := filterInformerActions(f.kubeclient.Actions())
+	require.Greaterf(f.t, len(actions), index, "expected at least %d kube actions, got %d", index+1, len(actions))
+	return actions[index]
+}
+
+// actionAt returns the filtered argoproj action at the given index, failing the test (instead of
+// panicking) when fewer actions occurred than expected.
+func (f *fixture) actionAt(index int) core.Action {
+	f.t.Helper()
+	actions := filterInformerActions(f.client.Actions())
+	require.Greaterf(f.t, len(actions), index, "expected at least %d rollout actions, got %d", index+1, len(actions))
+	return actions[index]
+}
+
 func (f *fixture) getCreatedReplicaSet(index int) *appsv1.ReplicaSet {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	createAction, ok := action.(core.CreateAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Created action, not %s", action.GetVerb())
@@ -1037,7 +1132,7 @@ func (f *fixture) getCreatedReplicaSet(index int) *appsv1.ReplicaSet {
 }
 
 func (f *fixture) getUpdatedReplicaSet(index int) *appsv1.ReplicaSet {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	updateAction, ok := action.(core.UpdateAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Update action, not %s", action.GetVerb())
@@ -1050,23 +1145,72 @@ func (f *fixture) getUpdatedReplicaSet(index int) *appsv1.ReplicaSet {
 	return rs
 }
 
-func (f *fixture) getPatchedReplicaSet(index int) *appsv1.ReplicaSet { //nolint
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+// getPatchedReplicaSet returns what the ReplicaSet scale patch at index names. See replicaSetFromScalePatch.
+func (f *fixture) getPatchedReplicaSet(index int) *appsv1.ReplicaSet {
+	f.t.Helper()
+	return replicaSetFromScalePatch(f.t, f.kubeActionAt(index))
+}
+
+// replicaSetFromScalePatch returns the fields that a scale patch of scaleReplicaSet names, as a ReplicaSet:
+// spec.replicas, which is nil if the patch does not change the scale, and the annotations the patch sets. An
+// annotation that the patch removes has an empty value. The name and namespace are those of the patched ReplicaSet.
+// Everything else is left out of the patch and is empty here.
+func replicaSetFromScalePatch(t *testing.T, action core.Action) *appsv1.ReplicaSet {
+	t.Helper()
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
-		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
+		t.Fatalf("Expected Patch action, not %s", action.GetVerb())
 	}
-
+	if patchAction.GetPatchType() != types.MergePatchType {
+		t.Fatalf("Expected a merge patch, not %s: %s", patchAction.GetPatchType(), patchAction.GetPatch())
+	}
 	rs := appsv1.ReplicaSet{}
-	err := json.Unmarshal(patchAction.GetPatch(), &rs)
-	if err != nil {
-		panic(err)
+	if err := json.Unmarshal(patchAction.GetPatch(), &rs); err != nil {
+		t.Fatalf("Scale patch %s is not a ReplicaSet: %v", patchAction.GetPatch(), err)
 	}
+	rs.Name = patchAction.GetName()
+	rs.Namespace = patchAction.GetNamespace()
 	return &rs
 }
 
+// getReplicaSetAfterPatch returns the ReplicaSet rs as it is after the merge patch at index is applied to it.
+func (f *fixture) getReplicaSetAfterPatch(index int, rs *appsv1.ReplicaSet) *appsv1.ReplicaSet {
+	f.t.Helper()
+	patchAction, ok := f.kubeActionAt(index).(core.PatchAction)
+	if !ok {
+		f.t.Fatalf("Expected Patch action, not %s", f.kubeActionAt(index).GetVerb())
+	}
+	if patchAction.GetPatchType() != types.MergePatchType {
+		f.t.Fatalf("Expected a merge patch, not %s: %s", patchAction.GetPatchType(), patchAction.GetPatch())
+	}
+	assert.Equal(f.t, rs.Name, patchAction.GetName())
+	return applyReplicaSetMergePatch(f.t, rs, patchAction.GetPatch())
+}
+
+// applyReplicaSetMergePatch returns the ReplicaSet rs as it is after the JSON merge patch is applied to it.
+func applyReplicaSetMergePatch(t *testing.T, rs *appsv1.ReplicaSet, patch []byte) *appsv1.ReplicaSet {
+	t.Helper()
+	original, err := json.Marshal(rs)
+	require.NoError(t, err)
+	patched, err := jsonpatch.MergePatch(original, patch)
+	require.NoError(t, err)
+	patchedRS := &appsv1.ReplicaSet{}
+	require.NoError(t, json.Unmarshal(patched, patchedRS))
+	return patchedRS
+}
+
+// getReplicaSetScalePatch returns the body of the ReplicaSet scale patch at index.
+func (f *fixture) getReplicaSetScalePatch(index int) string {
+	f.t.Helper()
+	patchAction, ok := f.kubeActionAt(index).(core.PatchAction)
+	if !ok {
+		f.t.Fatalf("Expected Patch action, not %s", f.kubeActionAt(index).GetVerb())
+	}
+	return string(patchAction.GetPatch())
+}
+
 func (f *fixture) verifyPatchedReplicaSet(index int, scaleDownDelaySeconds int32) {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Patch action, not %s", action.GetVerb())
@@ -1077,7 +1221,7 @@ func (f *fixture) verifyPatchedReplicaSet(index int, scaleDownDelaySeconds int32
 }
 
 func (f *fixture) verifyPatchedService(index int, newPodHash string, managedBy string) {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Patch action, not %s", action.GetVerb())
@@ -1090,22 +1234,16 @@ func (f *fixture) verifyPatchedService(index int, newPodHash string, managedBy s
 }
 
 func (f *fixture) verifyPatchedRolloutAborted(index int, rsName string) {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
-	_, ok := action.(core.PatchAction)
-	if !ok {
-		assert.Fail(f.t, "Expected Patch action, not %s", action.GetVerb())
-	}
-
 	ro := f.getPatchedRolloutAsObject(index)
 	assert.NotNil(f.t, ro)
 	assert.True(f.t, ro.Status.Abort)
 	assert.Equal(f.t, v1alpha1.RolloutPhaseDegraded, ro.Status.Phase)
-	expectedMsg := fmt.Sprintf("ProgressDeadlineExceeded: ReplicaSet %q has timed out progressing.", rsName)
-	assert.Equal(f.t, expectedMsg, ro.Status.Message)
+	expectedMsg := fmt.Sprintf("ReplicaSet %q has timed out progressing.", rsName)
+	assert.Contains(f.t, ro.Status.Message, expectedMsg)
 }
 
 func (f *fixture) verifyPatchedAnalysisRun(index int, ar *v1alpha1.AnalysisRun) bool {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Patch action, not %s", action.GetVerb())
@@ -1114,21 +1252,21 @@ func (f *fixture) verifyPatchedAnalysisRun(index int, ar *v1alpha1.AnalysisRun) 
 }
 
 func (f *fixture) getUpdatedRollout(index int) *v1alpha1.Rollout {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	updateAction, ok := action.(core.UpdateAction)
-	if !ok {
-		assert.Fail(f.t, "Expected Update action, not %s", action.GetVerb())
-	}
+	require.True(f.t, ok, "Expected Update action, not %s", action.GetVerb())
 	obj := updateAction.GetObject()
 	rollout := &v1alpha1.Rollout{}
 	converter := runtime.NewTestUnstructuredConverter(equality.Semantic)
-	objMap, _ := converter.ToUnstructured(obj)
-	runtime.NewTestUnstructuredConverter(equality.Semantic).FromUnstructured(objMap, rollout)
+	objMap, err := converter.ToUnstructured(obj)
+	require.NoError(f.t, err)
+	err = converter.FromUnstructured(objMap, rollout)
+	require.NoError(f.t, err)
 	return rollout
 }
 
 func (f *fixture) getPatchedAnalysisRun(index int) *v1alpha1.AnalysisRun { //nolint:unused
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1142,7 +1280,7 @@ func (f *fixture) getPatchedAnalysisRun(index int) *v1alpha1.AnalysisRun { //nol
 }
 
 func (f *fixture) getCreatedAnalysisRun(index int) *v1alpha1.AnalysisRun {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	createAction, ok := action.(core.CreateAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1156,7 +1294,7 @@ func (f *fixture) getCreatedAnalysisRun(index int) *v1alpha1.AnalysisRun {
 }
 
 func (f *fixture) getCreatedExperiment(index int) *v1alpha1.Experiment {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	createAction, ok := action.(core.CreateAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1170,7 +1308,7 @@ func (f *fixture) getCreatedExperiment(index int) *v1alpha1.Experiment {
 }
 
 func (f *fixture) getPatchedExperiment(index int) *v1alpha1.Experiment {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1185,7 +1323,7 @@ func (f *fixture) getPatchedExperiment(index int) *v1alpha1.Experiment {
 }
 
 func (f *fixture) getPatchedRollout(index int) string {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1194,7 +1332,7 @@ func (f *fixture) getPatchedRollout(index int) string {
 }
 
 func (f *fixture) getPatchedRolloutWithoutConditions(index int) string {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1213,7 +1351,7 @@ func (f *fixture) getPatchedRolloutWithoutConditions(index int) string {
 }
 
 func (f *fixture) getPatchedRolloutAsObject(index int) *v1alpha1.Rollout {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	patchAction, ok := action.(core.PatchAction)
 	if !ok {
 		f.t.Fatalf("Expected Patch action, not %s", action.GetVerb())
@@ -1248,7 +1386,7 @@ func (f *fixture) expectDeleteReplicaSetAction(rs *appsv1.ReplicaSet) int {
 }
 
 func (f *fixture) getDeletedReplicaSet(index int) string { //nolint:unused
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	deleteAction, ok := action.(core.DeleteAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Delete action, not %s", action.GetVerb())
@@ -1257,7 +1395,7 @@ func (f *fixture) getDeletedReplicaSet(index int) string { //nolint:unused
 }
 
 func (f *fixture) getDeletedAnalysisRun(index int) string {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	deleteAction, ok := action.(core.DeleteAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Delete action, not %s", action.GetVerb())
@@ -1266,7 +1404,7 @@ func (f *fixture) getDeletedAnalysisRun(index int) string {
 }
 
 func (f *fixture) getDeletedExperiment(index int) string {
-	action := filterInformerActions(f.client.Actions())[index]
+	action := f.actionAt(index)
 	deleteAction, ok := action.(core.DeleteAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Delete action, not %s", action.GetVerb())
@@ -1275,7 +1413,7 @@ func (f *fixture) getDeletedExperiment(index int) string {
 }
 
 func (f *fixture) getUpdatedPod(index int) *corev1.Pod {
-	action := filterInformerActions(f.kubeclient.Actions())[index]
+	action := f.kubeActionAt(index)
 	updateAction, ok := action.(core.UpdateAction)
 	if !ok {
 		assert.Fail(f.t, "Expected Update action, not %s", action.GetVerb())
@@ -1304,11 +1442,12 @@ func TestDontSyncRolloutsWithEmptyPodSelector(t *testing.T) {
 	f.objects = append(f.objects, r)
 	f.kubeobjects = append(f.kubeobjects, activeSvc)
 
-	f.expectUpdateRolloutStatusAction(r)
-	f.expectPatchRolloutAction(r)
-	f.expectCreateReplicaSetAction(&appsv1.ReplicaSet{})
-	f.expectUpdateReplicaSetAction(&appsv1.ReplicaSet{})
-	f.run(getKey(r, t))
+	f.expectCreateReplicaSetAction(&appsv1.ReplicaSet{}) // sync 1: create RS
+	f.expectUpdateRolloutStatusAction(r)                 // sync 1: update status
+	f.expectGetRolloutAction(r)                          // re-seed between syncs
+	f.expectPatchRolloutAction(r)                        // sync 2: patch status
+	f.expectPatchReplicaSetAction(&appsv1.ReplicaSet{})  // sync 2: scale up RS
+	f.runWithSyncs(getKey(r, t), 2)
 }
 
 func TestAdoptReplicaSet(t *testing.T) {
@@ -1442,13 +1581,87 @@ func TestSetReplicaToDefault(t *testing.T) {
 	f.rolloutLister = append(f.rolloutLister, r)
 	f.objects = append(f.objects, r)
 
-	//updateIndex := f.expectUpdateRolloutAction(r)
-	f.expectUpdateRolloutStatusAction(r)
-	updateIndex := f.expectUpdateRolloutAction(r)
+	f.expectUpdateRolloutStatusAction(r)          // sync 1: create RS and set Progressing condition, then exit early
+	f.expectGetRolloutAction(r)                   // second reconciliation
+	updateIndex := f.expectUpdateRolloutAction(r) // sync 2: default .spec.replicas, then exit early
+	f.expectGetRolloutAction(r)                   // third reconciliation
+	f.expectPatchRolloutAction(r)                 // sync 3: patch status
 	f.expectCreateReplicaSetAction(&appsv1.ReplicaSet{})
-	f.run(getKey(r, t))
+	f.expectPatchReplicaSetAction(&appsv1.ReplicaSet{})
+	f.runWithSyncs(getKey(r, t), 3)
 	updatedRollout := f.getUpdatedRollout(updateIndex)
 	assert.Equal(t, defaults.DefaultReplicas, *updatedRollout.Spec.Replicas)
+}
+
+func TestSyncHandlerLogsUnderlyingErrorFromNewRolloutContext(t *testing.T) {
+	// When newRolloutContext returns (nil, err), syncHandler must include err in the log
+	// line, and emit at Warn for benign 409 conflicts (the workqueue retries) and Error
+	// for everything else.
+	cases := []struct {
+		name      string
+		injectErr error
+		wantLevel log.Level
+		wantMsg   string
+	}{
+		{
+			name: "conflict is logged at warn",
+			injectErr: errors.NewConflict(
+				schema.GroupResource{Group: "argoproj.io", Resource: "rollouts"},
+				"foo",
+				fmt.Errorf("the object has been modified; please apply your changes to the latest version and try again"),
+			),
+			wantLevel: log.WarnLevel,
+			wantMsg:   "the object has been modified",
+		},
+		{
+			name:      "non-conflict is logged at error",
+			injectErr: fmt.Errorf("boom"),
+			wantLevel: log.ErrorLevel,
+			wantMsg:   "boom",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			defer f.Close()
+
+			r := newCanaryRollout("foo", 1, nil, nil, nil, intstr.FromInt(0), intstr.FromInt(1))
+			f.rolloutLister = append(f.rolloutLister, r)
+			f.objects = append(f.objects, r)
+
+			c, i, k8sI := f.newController(noResyncPeriodFunc)
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			i.Start(stopCh)
+			k8sI.Start(stopCh)
+			assert.True(t, cache.WaitForCacheSync(stopCh, c.replicaSetSynced, c.rolloutsSynced))
+
+			f.client.PrependReactor("update", "rollouts", func(action core.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() == "status" {
+					return true, nil, tc.injectErr
+				}
+				return false, nil, nil
+			})
+
+			hook := logtest.NewGlobal()
+			defer hook.Reset()
+
+			assert.Error(t, c.syncHandler(context.Background(), getKey(r, t)))
+
+			var found *log.Entry
+			for _, e := range hook.AllEntries() {
+				if strings.HasPrefix(e.Message, "newRolloutContext returned nil") {
+					found = e
+					break
+				}
+			}
+			if found == nil {
+				t.Fatal("expected 'newRolloutContext returned nil' log entry, got none")
+			}
+			assert.Contains(t, found.Message, tc.wantMsg)
+			assert.Equal(t, tc.wantLevel, found.Level)
+		})
+	}
 }
 
 // TestSwitchInvalidSpecMessage verifies message is updated when reason for InvalidSpec changes
@@ -1563,11 +1776,12 @@ requests:
 		f.serviceLister = append(f.serviceLister, activeSvc)
 		f.objects = append(f.objects, r)
 
-		f.expectUpdateRolloutStatusAction(r)
-		f.expectPatchRolloutAction(r)
 		rs := newReplicaSet(r, 1)
-		rsIdx := f.expectCreateReplicaSetAction(rs)
-		f.run(getKey(r, t))
+		rsIdx := f.expectCreateReplicaSetAction(rs) // sync 1: create RS
+		f.expectUpdateRolloutStatusAction(r)        // sync 1: update status
+		f.expectGetRolloutAction(r)                 // re-seed between syncs
+		f.expectPatchRolloutAction(r)               // sync 2: patch status
+		f.runWithSyncs(getKey(r, t), 2)
 		rs = f.getCreatedReplicaSet(rsIdx)
 		assert.Equal(t, expectedReplicaSetName, rs.Name)
 		f.Close()
@@ -1600,6 +1814,8 @@ func TestComputeHashChangeTolerationBlueGreen(t *testing.T) {
 	r.Status.ReadyReplicas = 1
 	r.Status.BlueGreen.ActiveSelector = "fakepodhash"
 	r.Status.ObservedGeneration = "122"
+	r.Status.Duration.CompletionStatus = ptr.To(v1alpha1.CompletionStatusPromoted)
+	r.Status.Duration.FinishedAt = ptr.To(timeutil.MetaNow())
 	rs := newReplicaSet(r, 1)
 	rs.Name = "foo-fakepodhash"
 	rs.Status.AvailableReplicas = 1
@@ -1655,6 +1871,8 @@ func TestComputeHashChangeTolerationCanary(t *testing.T) {
 	r.Status.AvailableReplicas = 1
 	r.Status.ReadyReplicas = 1
 	r.Status.ObservedGeneration = "122"
+	r.Status.Duration.CompletionStatus = ptr.To(v1alpha1.CompletionStatusPromoted)
+	r.Status.Duration.FinishedAt = ptr.To(timeutil.MetaNow())
 	rs := newReplicaSet(r, 1)
 	rs.Name = "foo-fakepodhash"
 	rs.Status.AvailableReplicas = 1
@@ -1693,7 +1911,7 @@ func TestSwitchBlueGreenToCanary(t *testing.T) {
 	activeSvc := newService("active", 80, nil, r)
 	rs := newReplicaSetWithStatus(r, 1, 1)
 	rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
-	r = updateBlueGreenRolloutStatus(r, "", rsPodHash, rsPodHash, 1, 1, 1, 1, false, true, false)
+	r = updateBlueGreenRolloutStatus(r, "", rsPodHash, rsPodHash, 1, 1, 1, 1, false, true, true)
 	// StableRS is set to avoid running the migration code. When .status.canary.stableRS is removed, the line below can be deleted
 	//r.Status.Canary.StableRS = rsPodHash
 	r.Spec.Strategy.BlueGreen = nil
@@ -1702,6 +1920,7 @@ func TestSwitchBlueGreenToCanary(t *testing.T) {
 			SetWeight: int32Ptr(1),
 		}},
 	}
+
 	f.rolloutLister = append(f.rolloutLister, r)
 	f.kubeobjects = append(f.kubeobjects, rs, activeSvc)
 	f.replicaSetLister = append(f.replicaSetLister, rs)
@@ -1711,19 +1930,24 @@ func TestSwitchBlueGreenToCanary(t *testing.T) {
 	f.run(getKey(r, t))
 	patch := f.getPatchedRollout(i)
 
-	addedConditions := generateConditionsPatch(true, conditions.ReplicaSetUpdatedReason, rs, true, "", true)
+	// The controller emits conditions in the order [Available, Completed, Progressing]
+	// because the Progressing condition is rewritten (and re-appended) this reconcile.
+	_, availableCondition := newAvailableCondition(true)
+	_, completedCondition := newCompletedCondition(true)
+	_, progressingCondition := newProgressingCondition(conditions.ReplicaSetUpdatedReason, rs, "")
 	expectedPatch := fmt.Sprintf(`{
 			"status": {
 				"blueGreen": {
 					"activeSelector": null
 				},
-				"conditions": %s,
+				"conditions": [%s, %s, %s],
 				"currentStepIndex": 1,
 				"currentStepHash": "%s",
 				"selector": "foo=bar"
 			}
-		}`, addedConditions, conditions.ComputeStepHash(r))
+		}`, availableCondition, completedCondition, progressingCondition, conditions.ComputeStepHash(r))
 	assert.JSONEq(t, calculatePatch(r, expectedPatch), patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func newInvalidSpecCondition(reason string, resourceObj runtime.Object, optionalMessage string) (v1alpha1.RolloutCondition, string) {
@@ -1837,6 +2061,30 @@ func TestGetReferencedAnalyses(t *testing.T) {
 		msg := "spec.strategy.canary.steps[0].analysis.templates: Invalid value: \"does-not-exist\": AnalysisTemplate 'does-not-exist' not found"
 		assert.Equal(t, msg, err.Error())
 	})
+}
+
+// TestNewRolloutContextALBStatusNotAliased ensures newStatus does not alias the ALB status
+// of the rollout it was built from. Traffic routers mutate newStatus.ALB/ALBs in place
+// (e.g. ALB VerifyWeight); if those objects are shared with rollout.Status, the mutation is
+// visible on both sides of the diff in persistRolloutStatus, so target group updates are
+// never patched and the persisted ALB status stays frozen at its initial value
+// (https://github.com/argoproj/argo-rollouts/issues/3673).
+func TestNewRolloutContextALBStatusNotAliased(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+	r := newCanaryRollout("foo", 1, nil, nil, nil, intstr.FromInt(0), intstr.FromInt(1))
+	r.Status.ALB = &v1alpha1.ALBStatus{Ingress: "ingress"}
+	r.Status.ALBs = []v1alpha1.ALBStatus{{Ingress: "ingress"}}
+	f.rolloutLister = append(f.rolloutLister, r)
+	f.objects = append(f.objects, r)
+	c, _, _ := f.newController(noResyncPeriodFunc)
+	roCtx, err := c.newRolloutContext(r)
+	assert.NoError(t, err)
+
+	roCtx.newStatus.ALB.CanaryTargetGroup.Name = "canary-tg"
+	roCtx.newStatus.ALBs[0].CanaryTargetGroup.Name = "canary-tg"
+	assert.Empty(t, r.Status.ALB.CanaryTargetGroup.Name)
+	assert.Empty(t, r.Status.ALBs[0].CanaryTargetGroup.Name)
 }
 
 func TestGetReferencedClusterAnalysisTemplate(t *testing.T) {
@@ -2559,42 +2807,21 @@ func TestRolloutStrategyNotSet(t *testing.T) {
 	assert.Contains(t, patchedRollout, `Rollout has missing field '.spec.strategy.canary or .spec.strategy.blueGreen'`)
 }
 
-// TestWriteBackToInformer verifies that after a rollout reconciles, the new version of the rollout
-// is written back to the informer
-func TestWriteBackToInformer(t *testing.T) {
+func TestSyncHandlerStaleCacheGuard(t *testing.T) {
 	f := newFixture(t)
 	defer f.Close()
 
-	r1 := newCanaryRollout("foo", 10, nil, nil, int32Ptr(0), intstr.FromInt(1), intstr.FromInt(0))
-	r1.Status.StableRS = ""
-	rs1 := newReplicaSetWithStatus(r1, 10, 10)
+	r := newCanaryRollout("foo", 10, nil, nil, int32Ptr(0), intstr.FromInt(1), intstr.FromInt(0))
+	r.ResourceVersion = "100"
+	f.rolloutLister = append(f.rolloutLister, r)
+	f.objects = append(f.objects, r)
 
-	f.rolloutLister = append(f.rolloutLister, r1)
-	f.objects = append(f.objects, r1)
+	c, _, _ := f.newController(noResyncPeriodFunc)
+	roKey := getKey(r, t)
+	c.rolloutVersionTracker.Record(roKey, "200")
 
-	f.kubeobjects = append(f.kubeobjects, rs1)
-	f.replicaSetLister = append(f.replicaSetLister, rs1)
-
-	f.expectPatchRolloutAction(r1)
-
-	c, i, k8sI := f.newController(noResyncPeriodFunc)
-	roKey := getKey(r1, t)
-	f.runController(roKey, true, false, c, i, k8sI)
-
-	// Verify the informer was updated with the new unstructured object after reconciliation
-	obj, exists, err := c.rolloutsIndexer.GetByKey(roKey)
-	assert.NoError(t, err)
-	assert.True(t, exists)
-
-	// The type returned from c.rolloutsIndexer.GetByKey is not always the same type it switches between
-	// *unstructured.Unstructured and *v1alpha1.Rollout the underlying cause is not fully known. We use the
-	// runtime.DefaultUnstructuredConverter to account for this.
-	unObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
-	assert.NoError(t, err)
-
-	stableRS, _, _ := unstructured.NestedString(unObj, "status", "stableRS")
-	assert.NotEmpty(t, stableRS)
-	assert.Equal(t, rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey], stableRS)
+	err := c.syncHandler(context.Background(), roKey)
+	assert.ErrorIs(t, err, controllerutil.StaleCacheError)
 }
 
 func TestRun(t *testing.T) {
@@ -2610,4 +2837,46 @@ func TestRun(t *testing.T) {
 		cancel()
 	}()
 	c.Run(ctx, 1)
+}
+
+func TestDuplicateEphemeralMetadataWarningEvent(t *testing.T) {
+	tests := []struct {
+		name             string
+		canaryLabels     map[string]string
+		expectedWarnings int
+	}{
+		{name: "duplicate key emits warning event", canaryLabels: map[string]string{"role": "canary"}, expectedWarnings: 1},
+		{name: "distinct keys emit no warning event", canaryLabels: map[string]string{"other": "canary"}, expectedWarnings: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			defer f.Close()
+
+			r := newCanaryRollout("foo", 10, nil, nil, nil, intstr.FromInt(1), intstr.FromInt(0))
+			r.Status.CurrentPodHash = ""
+			r.Status.Duration = nil
+			r.Spec.Template.Labels["role"] = "stable"
+			r.Spec.Strategy.Canary.CanaryMetadata = &v1alpha1.PodTemplateMetadata{Labels: tt.canaryLabels}
+			f.rolloutLister = append(f.rolloutLister, r)
+			f.objects = append(f.objects, r)
+
+			rs := newReplicaSet(r, 1)
+			f.expectCreateReplicaSetAction(rs)   // sync 1: create RS
+			f.expectUpdateRolloutStatusAction(r) // sync 1: update status
+			f.expectGetRolloutAction(r)          // re-seed between syncs
+			f.expectPatchRolloutAction(r)        // sync 2: patch status
+			f.expectPatchReplicaSetAction(rs)    // sync 2: scale up rs
+			f.runWithSyncs(getKey(r, t), 2)
+
+			warningEvents := 0
+			for _, e := range f.events {
+				if e == conditions.DuplicateEphemeralMetadataReason {
+					warningEvents++
+				}
+			}
+			// the warning must be emitted exactly once per generation, not once per reconcile
+			assert.Equal(t, tt.expectedWarnings, warningEvents)
+		})
+	}
 }

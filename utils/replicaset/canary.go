@@ -227,8 +227,9 @@ func approximateWeightedCanaryStableReplicaCounts(specReplicas, desiredWeight, m
 	}
 	var options []canaryOption
 
-	ceilWeightedCanaryCount := int32(math.Ceil(float64(specReplicas*desiredWeight) / float64(maxWeight)))
-	floorWeightedCanaryCount := int32(math.Floor(float64(specReplicas*desiredWeight) / float64(maxWeight)))
+	weightedCanaryCount := float64(specReplicas) * float64(desiredWeight) / float64(maxWeight)
+	ceilWeightedCanaryCount := int32(math.Ceil(weightedCanaryCount))
+	floorWeightedCanaryCount := int32(math.Floor(weightedCanaryCount))
 
 	tied := floorCeilingTied(desiredWeight, maxWeight, specReplicas)
 
@@ -284,7 +285,7 @@ func floorCeilingTied(desiredWeight, maxWeight, totalReplicas int32) bool {
 // weightDelta calculates the difference that the canary replicas will be from the desired weight
 // This is used to pick the closest approximation of canary counts.
 func weightDelta(desiredWeight, maxWeight, canaryReplicas, totalReplicas int32) float64 {
-	actualWeight := float64(canaryReplicas*maxWeight) / float64(totalReplicas)
+	actualWeight := float64(canaryReplicas) * float64(maxWeight) / float64(totalReplicas)
 	return math.Abs(actualWeight - float64(desiredWeight))
 }
 
@@ -528,6 +529,16 @@ func GetDesiredCanaryWeight(rollout *v1alpha1.Rollout, newRS, stableRS *appsv1.R
 		expectedCanaryReplicas := rolloutSpecReplica - stableRS.Status.AvailableReplicas
 		// max makes sure that scaling down NewRS replicas will catch up with scaling up stableRS replicas
 		canaryReplicas := max(expectedCanaryReplicas, newRS.Status.AvailableReplicas)
+		if defaults.HasExplicitAbortScaleDownDelay(rollout) {
+			// An explicitly set abortScaleDownDelaySeconds keeps the canary at full scale
+			// until its scale-down deadline, and the deadline annotation is only added once
+			// the stable RS is fully scaled (see reconcileNewReplicaSet). The canary's size
+			// therefore must not hold the weight up, otherwise the weight can never step
+			// below the smallest setWeight step and the abort deadlocks: weight step-down
+			// waits on canary drain, canary drain waits on stable reaching full scale, and
+			// stable scale-up waits on weight step-down.
+			canaryReplicas = expectedCanaryReplicas
+		}
 		// find next step to scale down NewRS to
 		for i := len(rollout.Spec.Strategy.Canary.Steps) - 1; i >= 0; i-- {
 			step := rollout.Spec.Strategy.Canary.Steps[i]

@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -17,6 +20,7 @@ import (
 	k8sinformers "k8s.io/client-go/informers"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
 	"github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
@@ -24,9 +28,11 @@ import (
 	"github.com/argoproj/argo-rollouts/rollout/trafficrouting/istio"
 	testutil "github.com/argoproj/argo-rollouts/test/util"
 	"github.com/argoproj/argo-rollouts/utils/annotations"
+	controllerutil "github.com/argoproj/argo-rollouts/utils/controller"
 	istioutil "github.com/argoproj/argo-rollouts/utils/istio"
 	logutil "github.com/argoproj/argo-rollouts/utils/log"
 	"github.com/argoproj/argo-rollouts/utils/record"
+	resourceversionutil "github.com/argoproj/argo-rollouts/utils/resourceversion"
 	timeutil "github.com/argoproj/argo-rollouts/utils/time"
 	unstructuredutil "github.com/argoproj/argo-rollouts/utils/unstructured"
 )
@@ -130,6 +136,34 @@ func TestGetReplicaSetsForRollouts(t *testing.T) {
 		})
 	}
 
+}
+
+// TestGetReplicaSetsForRolloutsReturnsCopy ensures that getReplicaSetsForRollouts returns fresh
+// DeepCopies of the ReplicaSets on every call, rather than the shared pointers held by the informer
+// cache. The Rollout reconciliation mutates these objects, so handing out the cached pointers would
+// corrupt the shared cache.
+func TestGetReplicaSetsForRollouts_ReturnsCopy(t *testing.T) {
+	selector := map[string]string{"app": "nginx"}
+	timestamp := metav1.Date(2016, 5, 20, 2, 0, 0, 0, time.UTC)
+	rollout := newRollout("foo", 1, int32Ptr(1), selector)
+	existingRS := rs("foo-v1", 1, selector, timestamp, newRolloutControllerRef(rollout))
+
+	f := newFixture(t)
+	defer f.Close()
+	f.rolloutLister = append(f.rolloutLister, rollout)
+	f.objects = append(f.objects, rollout)
+	f.replicaSetLister = append(f.replicaSetLister, existingRS)
+	f.kubeobjects = append(f.kubeobjects, existingRS)
+
+	c, _, _ := f.newController(noResyncPeriodFunc)
+
+	first, err := c.getReplicaSetsForRollouts(rollout)
+	assert.NoError(t, err)
+	assert.Len(t, first, 1)
+
+	// The returned ReplicaSet must be a copy, not the object stored in the informer cache, so callers
+	// can mutate the result without corrupting the shared cache.
+	assert.NotSame(t, existingRS, first[0], "returned ReplicaSet must point to a different object than the one in the informer cache")
 }
 
 func TestReconcileNewReplicaSet(t *testing.T) {
@@ -311,12 +345,202 @@ func TestReconcileNewReplicaSet(t *testing.T) {
 				t.Errorf("expected 1 action during scale, got: %v", fake.Actions())
 				return
 			}
-			updated := k8sfake.Actions()[0].(core.UpdateAction).GetObject().(*appsv1.ReplicaSet)
-			if e, a := test.expectedNewReplicas, int(*(updated.Spec.Replicas)); e != a {
-				t.Errorf("expected update to %d replicas, got %d", e, a)
+			patched := replicaSetFromScalePatch(t, k8sfake.Actions()[0])
+			if patched.Spec.Replicas == nil {
+				t.Errorf("expected the patch to set %d replicas, got none", test.expectedNewReplicas)
+			} else if e, a := test.expectedNewReplicas, int(*(patched.Spec.Replicas)); e != a {
+				t.Errorf("expected patch to %d replicas, got %d", e, a)
 			}
 		})
 	}
+}
+
+// TestReconcileNewReplicaSetAbortDelaySyncsReplicasAnnotation verifies that the abort
+// scale-down-delay paths, which intentionally hold the newRS at its current size, still sync
+// the desired-replicas annotation with spec.replicas. isScalingEvent() compares that
+// annotation to spec.replicas, so leaving it stale would short-circuit every reconcile to
+// syncReplicasOnly() (which skips traffic routing) until the scale-down deadline elapsed.
+func TestReconcileNewReplicaSetAbortDelaySyncsReplicasAnnotation(t *testing.T) {
+	tests := []struct {
+		name              string
+		deadlineAnnotated bool
+	}{
+		{name: "before the scale-down deadline is added", deadlineAnnotated: false},
+		{name: "while waiting out the scale-down deadline", deadlineAnnotated: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stableRS := rs("foo-v1", 5, nil, noTimestamp, nil)
+			newRS := rs("foo-v2", 5, nil, noTimestamp, nil)
+			// HPA scaled the rollout from 5 to 4 mid-abort: the newRS desired-replicas
+			// annotation (5) no longer matches spec.replicas (4)
+			rollout := newBlueGreenRollout("foo", 4, nil, "", "")
+			rollout.Status.Abort = true
+			abortScaleDownDelaySeconds := int32(30)
+			rollout.Spec.Strategy = v1alpha1.RolloutStrategy{
+				BlueGreen: &v1alpha1.BlueGreenStrategy{
+					AbortScaleDownDelaySeconds: &abortScaleDownDelaySeconds,
+				},
+			}
+			stableRS.Status.AvailableReplicas = 4
+			if test.deadlineAnnotated {
+				deadline := timeutil.Now().Add(time.Duration(abortScaleDownDelaySeconds) * time.Second).UTC().Format(time.RFC3339)
+				newRS.Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey] = deadline
+			}
+
+			fake := fake.Clientset{}
+			k8sfake := k8sfake.Clientset{}
+			f := newFixture(t)
+			defer f.Close()
+			f.objects = append(f.objects, rollout)
+			f.replicaSetLister = append(f.replicaSetLister, stableRS, newRS)
+			f.kubeobjects = append(f.kubeobjects, stableRS, newRS)
+			_, informers, k8sInformer := f.newController(noResyncPeriodFunc)
+			stopCh := make(chan struct{})
+			informers.Start(stopCh)
+			informers.WaitForCacheSync(stopCh)
+			close(stopCh)
+
+			roCtx := rolloutContext{
+				log:      logutil.WithRollout(rollout),
+				rollout:  rollout,
+				newRS:    newRS,
+				stableRS: stableRS,
+				reconcilerBase: reconcilerBase{
+					argoprojclientset:  &fake,
+					kubeclientset:      &k8sfake,
+					recorder:           record.NewFakeEventRecorder(),
+					resyncPeriod:       15 * time.Minute,
+					replicaSetInformer: k8sInformer.Apps().V1().ReplicaSets().Informer(),
+				},
+				pauseContext: &pauseContext{
+					rollout: rollout,
+				},
+			}
+			roCtx.enqueueRolloutAfter = func(obj any, duration time.Duration) {}
+
+			scaled, err := roCtx.reconcileNewReplicaSet()
+			assert.NoError(t, err)
+			assert.False(t, scaled)
+
+			actions := k8sfake.Actions()
+			assert.NotEmpty(t, actions, "expected a patch syncing the desired-replicas annotation")
+			patched := replicaSetFromScalePatch(t, actions[0])
+			assert.Nil(t, patched.Spec.Replicas, "newRS must be held at scale during the abort delay: the patch must not name spec.replicas")
+			assert.Equal(t, "4", patched.Annotations[annotations.DesiredReplicasAnnotation], "desired-replicas annotation must track spec.replicas so isScalingEvent() terminates")
+		})
+	}
+}
+
+// TestAbortScaleDownDelayDoesNotWedgeScalingEvent reconciles an aborted traffic-routed canary
+// that received a spec.replicas change (e.g. from an HPA) mid-abort. reconcile() short-circuits
+// to syncReplicasOnly, which must terminate the scaling event by syncing the newRS
+// desired-replicas annotation even though the canary is held at scale by the abort
+// scale-down delay. If the annotation stayed stale, every subsequent reconcile would
+// short-circuit too, freezing traffic routing at the pre-abort weight until the delay elapsed.
+func TestAbortScaleDownDelayDoesNotWedgeScalingEvent(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	steps := []v1alpha1.CanaryStep{
+		{SetWeight: ptr.To[int32](50)},
+		{Pause: &v1alpha1.RolloutPause{}},
+	}
+	r1 := newCanaryRollout("foo", 5, nil, steps, ptr.To[int32](1), intstr.FromInt(1), intstr.FromInt(1))
+	r1.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{SMI: &v1alpha1.SMITrafficRouting{}}
+	r1.Spec.Strategy.Canary.CanaryService = "canary"
+	r1.Spec.Strategy.Canary.StableService = "stable"
+	r1.Status.ReadyReplicas = 5
+	r1.Status.AvailableReplicas = 5
+	r2 := bumpVersion(r1)
+
+	// stable RS was already synced to the new size on a previous reconcile; the canary RS is
+	// held at 5 by the abort scale-down delay with a stale desired-replicas annotation, so
+	// isScalingEvent() is true
+	rs1 := newReplicaSetWithStatus(r1, 4, 4)
+	rs2 := newReplicaSetWithStatus(r2, 5, 5)
+	rs1.Annotations[annotations.DesiredReplicasAnnotation] = "4"
+	rs1PodHash := rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	canarySvc := newService("canary", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}, r1)
+	stableSvc := newService("stable", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}, r1)
+
+	r2.Status.Abort = true
+	r2.Status.AbortedAt = &metav1.Time{Time: timeutil.Now().Add(-1 * time.Minute)}
+	r2.Status.StableRS = rs1PodHash
+	r2.Status.Canary.Weights = &v1alpha1.TrafficWeights{
+		Canary: v1alpha1.WeightDestination{Weight: 50, ServiceName: "canary", PodTemplateHash: rs2PodHash},
+		Stable: v1alpha1.WeightDestination{Weight: 50, ServiceName: "stable", PodTemplateHash: rs1PodHash},
+	}
+	// HPA scaling event during the abort
+	r2.Spec.Replicas = ptr.To[int32](4)
+
+	f.kubeobjects = append(f.kubeobjects, rs1, rs2, canarySvc, stableSvc)
+	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
+	f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
+	f.rolloutLister = append(f.rolloutLister, r2)
+	f.objects = append(f.objects, r2)
+
+	patchedRSIndex := f.expectPatchReplicaSetAction(rs2) // desired-replicas annotation sync
+	f.expectPatchReplicaSetAction(rs2)                   // scale-down-deadline added
+	f.expectPatchRolloutAction(r2)
+	f.run(getKey(r2, t))
+
+	patchedRS := f.getPatchedReplicaSet(patchedRSIndex)
+	assert.Nil(t, patchedRS.Spec.Replicas, "canary RS must be held at scale during the abort delay: the patch must not name spec.replicas")
+	assert.Equal(t, "4", patchedRS.Annotations[annotations.DesiredReplicasAnnotation], "desired-replicas annotation must be synced so the scaling event terminates and the next reconcile takes the full path")
+}
+
+// TestFullyPromotedAbortedRolloutScalesOnScalingEvent reconciles a traffic-routed canary that is
+// fully promoted (stableRS == currentPodHash) but still has status.abort set, and that receives a
+// spec.replicas change (e.g. from an HPA). The stable RS is also the newRS, so the abort must be
+// cleared and the RS must be scaled, instead of being held at size by the abort scale-down delay.
+func TestFullyPromotedAbortedRolloutScalesOnScalingEvent(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	steps := []v1alpha1.CanaryStep{
+		{SetWeight: ptr.To[int32](50)},
+		{Pause: &v1alpha1.RolloutPause{}},
+	}
+	r1 := newCanaryRollout("foo", 5, nil, steps, ptr.To[int32](2), intstr.FromInt(1), intstr.FromInt(1))
+	r1.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{SMI: &v1alpha1.SMITrafficRouting{}}
+	r1.Spec.Strategy.Canary.CanaryService = "canary"
+	r1.Spec.Strategy.Canary.StableService = "stable"
+
+	rs1 := newReplicaSetWithStatus(r1, 5, 5)
+	rs1PodHash := rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	canarySvc := newService("canary", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}, r1)
+	stableSvc := newService("stable", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}, r1)
+
+	r1 = updateCanaryRolloutStatus(r1, rs1PodHash, 5, 5, 5, false)
+	r1.Status.Abort = true
+	r1.Status.AbortedAt = &metav1.Time{Time: timeutil.Now().Add(-1 * time.Hour)}
+	r1.Status.Canary.Weights = &v1alpha1.TrafficWeights{
+		Canary: v1alpha1.WeightDestination{Weight: 0, ServiceName: "canary", PodTemplateHash: rs1PodHash},
+		Stable: v1alpha1.WeightDestination{Weight: 100, ServiceName: "stable", PodTemplateHash: rs1PodHash},
+	}
+	// HPA scaling event while the abort flag is still set
+	r1.Spec.Replicas = ptr.To[int32](10)
+
+	f.kubeobjects = append(f.kubeobjects, rs1, canarySvc, stableSvc)
+	f.replicaSetLister = append(f.replicaSetLister, rs1)
+	f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
+	f.rolloutLister = append(f.rolloutLister, r1)
+	f.objects = append(f.objects, r1)
+
+	patchedRSIndex := f.expectPatchReplicaSetAction(rs1)
+	patchIndex := f.expectPatchRolloutAction(r1)
+	f.run(getKey(r1, t))
+
+	updatedRS := f.getPatchedReplicaSet(patchedRSIndex)
+	assert.Equal(t, int32(10), *updatedRS.Spec.Replicas, "fully promoted RS must follow spec.replicas even if the abort flag was set")
+	_, hasDeadline := updatedRS.Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey]
+	assert.False(t, hasDeadline, "fully promoted RS must not get an abort scale-down deadline")
+
+	patch := f.getPatchedRolloutAsObject(patchIndex)
+	assert.False(t, patch.Status.Abort)
+	assert.Nil(t, patch.Status.AbortedAt)
 }
 
 func TestReconcileOldReplicaSet(t *testing.T) {
@@ -849,13 +1073,28 @@ func TestScaleDownProgressively(t *testing.T) {
 			expectedDeploymentReplicas: 4,
 		},
 		{
-			name:                       "Do not scale deployment",
+			// A Deployment scaled back up after the migration (e.g. by a GitOps sync re-applying the
+			// manifest) must be drained again on a later revision, not left running forever.
+			name:                       "Rollout healthy on a later revision - Deployment scaled to 0",
 			deploymentReplicas:         5,
 			newRSReplicas:              5,
 			newRSRevision:              "2",
 			rolloutReplicas:            5,
 			rolloutReadyReplicas:       3,
 			rolloutPhase:               v1alpha1.RolloutPhaseHealthy,
+			abortScaleDownDelaySeconds: 0,
+			expectedDeploymentReplicas: 0,
+		},
+		{
+			// Mid-canary on a later revision the stable ReplicaSet already serves the traffic, so the
+			// Deployment must not be scaled up to make up the difference.
+			name:                       "Rollout progressing on a later revision - Deployment untouched",
+			deploymentReplicas:         5,
+			newRSReplicas:              5,
+			newRSRevision:              "2",
+			rolloutReplicas:            5,
+			rolloutReadyReplicas:       3,
+			rolloutPhase:               v1alpha1.RolloutPhaseProgressing,
 			abortScaleDownDelaySeconds: 0,
 			expectedDeploymentReplicas: 5,
 		},
@@ -895,4 +1134,274 @@ func TestScaleDownProgressively(t *testing.T) {
 			assert.Equal(t, test.expectedDeploymentReplicas, *updatedDeployment.Spec.Replicas)
 		})
 	}
+}
+
+func TestStaleReplicaSet(t *testing.T) {
+	newRS := func(name, resourceVersion string) *appsv1.ReplicaSet {
+		return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault, Name: name, ResourceVersion: resourceVersion}}
+	}
+	// newBase returns a reconcilerBase of a controller that wrote to foo and got resourceVersion 100 back. It never
+	// wrote to bar.
+	newBase := func() *reconcilerBase {
+		base := &reconcilerBase{replicaSetVersionTracker: resourceversionutil.NewTracker()}
+		base.recordReplicaSetWrite(newRS("foo", "100"))
+		return base
+	}
+
+	tests := []struct {
+		name      string
+		informer  []*appsv1.ReplicaSet
+		wantStale string
+	}{
+		{name: "the informer has not observed the write", informer: []*appsv1.ReplicaSet{newRS("bar", "5"), newRS("foo", "99")}, wantStale: "foo"},
+		{name: "resourceVersions are compared as numbers", informer: []*appsv1.ReplicaSet{newRS("foo", "9")}, wantStale: "foo"},
+		{name: "the informer has observed the write", informer: []*appsv1.ReplicaSet{newRS("bar", "5"), newRS("foo", "100")}},
+		{name: "the informer is ahead of the write", informer: []*appsv1.ReplicaSet{newRS("foo", "250")}},
+		{name: "a ReplicaSet that was not written to", informer: []*appsv1.ReplicaSet{newRS("bar", "5")}},
+		{name: "the same name in another namespace", informer: []*appsv1.ReplicaSet{{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "foo", ResourceVersion: "99"}}}},
+		// A ReplicaSet that was written to and is not in the informer may have been deleted: it does not hold up
+		// the reconcile.
+		{name: "the ReplicaSet is not in the informer", informer: nil},
+		{name: "a ReplicaSet without a resourceVersion", informer: []*appsv1.ReplicaSet{newRS("foo", "")}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stale := newBase().staleReplicaSet(test.informer)
+			if test.wantStale == "" {
+				assert.Nil(t, stale)
+				return
+			}
+			require.NotNil(t, stale)
+			assert.Equal(t, test.wantStale, stale.Name)
+		})
+	}
+
+	// The record of a write is kept only until the informer has caught up with it. After that nothing holds the
+	// Rollout up, whatever resourceVersion the informer has later.
+	t.Run("the record is dropped once the informer has observed the write", func(t *testing.T) {
+		base := newBase()
+		older := []*appsv1.ReplicaSet{newRS("foo", "99")}
+		require.NotNil(t, base.staleReplicaSet(older), "not observed yet: the record is kept")
+		require.NotNil(t, base.staleReplicaSet(older), "and it is kept for as long as the informer is behind")
+		require.Nil(t, base.staleReplicaSet([]*appsv1.ReplicaSet{newRS("foo", "100")}))
+		assert.Nil(t, base.staleReplicaSet(older))
+	})
+	t.Run("a later write is recorded again", func(t *testing.T) {
+		base := newBase()
+		require.Nil(t, base.staleReplicaSet([]*appsv1.ReplicaSet{newRS("foo", "100")}))
+		base.recordReplicaSetWrite(newRS("foo", "120"))
+		assert.NotNil(t, base.staleReplicaSet([]*appsv1.ReplicaSet{newRS("foo", "100")}))
+	})
+	t.Run("forgotten after the ReplicaSet is deleted", func(t *testing.T) {
+		base := newBase()
+		base.forgetReplicaSet(newRS("foo", "100"))
+		assert.Nil(t, base.staleReplicaSet([]*appsv1.ReplicaSet{newRS("foo", "99")}))
+	})
+	t.Run("without a tracker nothing is stale", func(t *testing.T) {
+		base := reconcilerBase{}
+		base.recordReplicaSetWrite(newRS("foo", "100"))
+		base.forgetReplicaSet(newRS("foo", "100"))
+		assert.Nil(t, base.staleReplicaSet([]*appsv1.ReplicaSet{newRS("foo", "99")}))
+	})
+}
+
+// Every write to a ReplicaSet is recorded with the resourceVersion the API server returned for it.
+func TestReplicaSetWritesAreRecorded(t *testing.T) {
+	deadline := timeutil.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+	tests := []struct {
+		name  string
+		write func(t *testing.T, roCtx *rolloutContext, rs *appsv1.ReplicaSet)
+	}{
+		{
+			name: "updateReplicaSet",
+			write: func(t *testing.T, roCtx *rolloutContext, rs *appsv1.ReplicaSet) {
+				rs.Spec.MinReadySeconds = 5
+				_, err := roCtx.updateReplicaSet(context.Background(), rs)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "addScaleDownDelay",
+			write: func(t *testing.T, roCtx *rolloutContext, rs *appsv1.ReplicaSet) {
+				delete(rs.Annotations, v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey)
+				require.NoError(t, roCtx.addScaleDownDelay(rs, 30*time.Second))
+			},
+		},
+		{
+			name: "removeScaleDownDelay",
+			write: func(t *testing.T, roCtx *rolloutContext, rs *appsv1.ReplicaSet) {
+				require.NoError(t, roCtx.removeScaleDownDelay(rs))
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ro := newCanaryRollout("foo", 10, nil, nil, ptr.To[int32](0), intstr.FromInt32(1), intstr.FromInt32(0))
+			rs := newReplicaSetWithStatus(ro, 10, 10)
+			rs.Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey] = deadline
+			rs.ResourceVersion = "250"
+			roCtx := &rolloutContext{
+				log:     logutil.WithRollout(ro),
+				rollout: ro,
+				reconcilerBase: reconcilerBase{
+					kubeclientset:            k8sfake.NewSimpleClientset(rs.DeepCopy()),
+					recorder:                 record.NewFakeEventRecorder(),
+					replicaSetVersionTracker: resourceversionutil.NewTracker(),
+				},
+				pauseContext: &pauseContext{rollout: ro},
+			}
+			older := rs.DeepCopy()
+			older.ResourceVersion = "249"
+			require.Nil(t, roCtx.staleReplicaSet([]*appsv1.ReplicaSet{older}))
+
+			test.write(t, roCtx, rs.DeepCopy())
+
+			assert.Equal(t, older, roCtx.staleReplicaSet([]*appsv1.ReplicaSet{older}), "a copy from before the write is stale")
+			assert.Nil(t, roCtx.staleReplicaSet([]*appsv1.ReplicaSet{rs}), "a copy with the resourceVersion of the write is not")
+		})
+	}
+}
+
+// The record of a write is dropped when the ReplicaSet is deleted, by this controller or by anything else, so that
+// the tracker does not grow with every ReplicaSet the controller has ever written to.
+func TestDeletedReplicaSetIsForgotten(t *testing.T) {
+	newOldReplicaSet := func() (*v1alpha1.Rollout, *appsv1.ReplicaSet, *appsv1.ReplicaSet) {
+		r1 := newCanaryRollout("foo", 1, ptr.To[int32](0), nil, nil, intstr.FromInt32(1), intstr.FromInt32(0))
+		r2 := bumpVersion(r1)
+		oldRS := newReplicaSetWithStatus(r1, 0, 0)
+		oldRS.ResourceVersion = "100"
+		older := oldRS.DeepCopy()
+		older.ResourceVersion = "99"
+		return r2, oldRS, older
+	}
+
+	t.Run("deleted by the revision history limit", func(t *testing.T) {
+		ro, oldRS, older := newOldReplicaSet()
+		roCtx := &rolloutContext{
+			log:     logutil.WithRollout(ro),
+			rollout: ro,
+			reconcilerBase: reconcilerBase{
+				kubeclientset:            k8sfake.NewSimpleClientset(oldRS.DeepCopy()),
+				argoprojclientset:        &fake.Clientset{},
+				recorder:                 record.NewFakeEventRecorder(),
+				replicaSetVersionTracker: resourceversionutil.NewTracker(),
+			},
+			pauseContext: &pauseContext{rollout: ro},
+		}
+		roCtx.recordReplicaSetWrite(oldRS)
+		require.NotNil(t, roCtx.staleReplicaSet([]*appsv1.ReplicaSet{older}))
+
+		require.NoError(t, roCtx.reconcileRevisionHistoryLimit([]*appsv1.ReplicaSet{oldRS}))
+
+		_, err := roCtx.kubeclientset.AppsV1().ReplicaSets(oldRS.Namespace).Get(context.Background(), oldRS.Name, metav1.GetOptions{})
+		require.True(t, k8serrors.IsNotFound(err), "the ReplicaSet should have been deleted: %v", err)
+		assert.Nil(t, roCtx.staleReplicaSet([]*appsv1.ReplicaSet{older}))
+	})
+
+	t.Run("delete event from the informer", func(t *testing.T) {
+		f := newFixture(t)
+		defer f.Close()
+		ro, oldRS, older := newOldReplicaSet()
+		f.kubeobjects = append(f.kubeobjects, oldRS)
+		f.rolloutLister = append(f.rolloutLister, ro)
+		f.objects = append(f.objects, ro)
+		c, _, k8sI := f.newController(noResyncPeriodFunc)
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		k8sI.Start(stopCh)
+		require.True(t, cache.WaitForCacheSync(stopCh, c.replicaSetSynced))
+
+		c.recordReplicaSetWrite(oldRS)
+		require.NotNil(t, c.staleReplicaSet([]*appsv1.ReplicaSet{older}))
+
+		require.NoError(t, f.kubeclient.AppsV1().ReplicaSets(oldRS.Namespace).Delete(context.Background(), oldRS.Name, metav1.DeleteOptions{}))
+
+		assert.Eventually(t, func() bool {
+			return c.staleReplicaSet([]*appsv1.ReplicaSet{older}) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+// A reconcile does not start from a ReplicaSet that is older than the controller's own last write to it.
+//
+// The Rollout is a traffic-routed canary. V1 was its stable ReplicaSet until V2 was fully promoted, and the
+// controller then gave V1 a scale-down-deadline, with a patch. V3 was applied right after. The informer has not
+// delivered that patch yet, so V1 looks like an intermediate ReplicaSet without a deadline, and those are scaled to
+// zero at once. The scale is a patch without a resourceVersion, so the API server would not reject it: the reconcile
+// has to wait instead.
+func TestSyncHandlerWaitsForReplicaSetInformerToObserveOwnWrite(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	steps := []v1alpha1.CanaryStep{{SetWeight: ptr.To[int32](10)}, {Pause: &v1alpha1.RolloutPause{}}}
+	r1 := newCanaryRollout("foo", 1, nil, steps, ptr.To[int32](1), intstr.FromInt32(1), intstr.FromInt32(1))
+	r1.Spec.Strategy.Canary.CanaryService = "canary"
+	r1.Spec.Strategy.Canary.StableService = "stable"
+	r1.Spec.Strategy.Canary.TrafficRouting = &v1alpha1.RolloutTrafficRouting{SMI: &v1alpha1.SMITrafficRouting{}}
+	r2 := bumpVersion(r1)
+	r3 := bumpVersion(r2)
+
+	rs2 := newReplicaSetWithStatus(r2, 1, 1) // stable
+	rs3 := newReplicaSetWithStatus(r3, 1, 1) // canary, at the scale of its step
+	rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	rs3PodHash := rs3.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+
+	// V1 as the informer has it, and as it is in the API after the controller's patch.
+	cachedRS1 := newReplicaSetWithStatus(r1, 1, 1)
+	cachedRS1.ResourceVersion = "100"
+	liveRS1 := cachedRS1.DeepCopy()
+	liveRS1.ResourceVersion = "101"
+	deadline := timeutil.Now().Add(30 * time.Second).UTC().Format(time.RFC3339)
+	liveRS1.Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey] = deadline
+
+	r3 = updateCanaryRolloutStatus(r3, rs2PodHash, 3, 1, 3, false)
+	r3.Status.ObservedGeneration = strconv.Itoa(int(r3.Generation))
+	r3.Status.Canary.Weights = &v1alpha1.TrafficWeights{
+		Canary: v1alpha1.WeightDestination{Weight: 10, ServiceName: "canary", PodTemplateHash: rs3PodHash},
+		Stable: v1alpha1.WeightDestination{Weight: 90, ServiceName: "stable", PodTemplateHash: rs2PodHash},
+	}
+	canarySvc := newService("canary", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs3PodHash}, r3)
+	stableSvc := newService("stable", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}, r3)
+
+	f.kubeobjects = append(f.kubeobjects, liveRS1, rs2, rs3, canarySvc, stableSvc)
+	f.replicaSetLister = append(f.replicaSetLister, cachedRS1, rs2, rs3)
+	f.serviceLister = append(f.serviceLister, canarySvc, stableSvc)
+	f.rolloutLister = append(f.rolloutLister, r3)
+	f.objects = append(f.objects, r3)
+
+	// The informers are not started: they hold what the fixture put in them.
+	c, _, k8sI := f.newController(noResyncPeriodFunc)
+	c.recordReplicaSetWrite(liveRS1)
+	getLiveRS1 := func() *appsv1.ReplicaSet {
+		rs, err := f.kubeclient.AppsV1().ReplicaSets(liveRS1.Namespace).Get(context.Background(), liveRS1.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return rs
+	}
+	writes := func(actions []core.Action) []string {
+		var writes []string
+		for _, action := range actions {
+			if verb := action.GetVerb(); verb != "get" && verb != "list" && verb != "watch" {
+				writes = append(writes, verb+" "+action.GetResource().Resource)
+			}
+		}
+		return writes
+	}
+
+	// The informer is behind our write: the reconcile is put off, nothing is written, and it is not counted as a
+	// reconcile.
+	err := c.syncHandler(context.Background(), getKey(r3, t))
+	require.ErrorIs(t, err, controllerutil.StaleCacheError)
+	assert.Empty(t, writes(f.kubeclient.Actions()))
+	assert.Empty(t, writes(f.client.Actions()))
+	f.metricsRecorder.AssertNotCalled(t, "IncRolloutReconcile", mock.Anything, mock.Anything)
+	assert.Equal(t, int32(1), *getLiveRS1().Spec.Replicas)
+	assert.Equal(t, deadline, getLiveRS1().Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey])
+
+	// The informer catches up: the reconcile runs, sees the deadline and leaves V1 scaled up.
+	require.NoError(t, k8sI.Apps().V1().ReplicaSets().Informer().GetIndexer().Update(liveRS1))
+	err = c.syncHandler(context.Background(), getKey(r3, t))
+	require.NoError(t, err)
+	f.metricsRecorder.AssertCalled(t, "IncRolloutReconcile", mock.Anything, mock.Anything)
+	assert.Equal(t, int32(1), *getLiveRS1().Spec.Replicas)
+	assert.Equal(t, deadline, getLiveRS1().Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey])
 }

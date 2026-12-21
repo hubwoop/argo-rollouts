@@ -15,6 +15,7 @@ import (
 	"k8s.io/kubernetes/pkg/controller"
 
 	"github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
+	"github.com/argoproj/argo-rollouts/utils/annotations"
 	"github.com/argoproj/argo-rollouts/utils/defaults"
 	logutil "github.com/argoproj/argo-rollouts/utils/log"
 	replicasetutil "github.com/argoproj/argo-rollouts/utils/replicaset"
@@ -36,12 +37,14 @@ func (c *rolloutContext) removeScaleDownDelay(rs *appsv1.ReplicaSet) error {
 		return nil
 	}
 	patch := fmt.Sprintf(removeScaleDownAtAnnotationsPatch, v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey)
-	rs, err := c.kubeclientset.AppsV1().ReplicaSets(rs.Namespace).Patch(ctx, rs.Name, patchtypes.JSONPatchType, []byte(patch), metav1.PatchOptions{})
+	patchedRS, err := c.kubeclientset.AppsV1().ReplicaSets(rs.Namespace).Patch(ctx, rs.Name, patchtypes.JSONPatchType, []byte(patch), metav1.PatchOptions{})
 	if err != nil {
 		return fmt.Errorf("error removing scale-down-deadline annotation from RS '%s': %w", rs.Name, err)
 	}
+	c.recordReplicaSetWrite(patchedRS)
 	c.log.Infof("Removed '%s' annotation from RS '%s'", v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey, rs.Name)
-	return err
+	delete(rs.Annotations, v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey)
+	return nil
 }
 
 // addScaleDownDelay injects the `scale-down-deadline` annotation to the ReplicaSet, or if
@@ -65,8 +68,82 @@ func (c *rolloutContext) addScaleDownDelay(rs *appsv1.ReplicaSet, scaleDownDelay
 	if err != nil {
 		return fmt.Errorf("error adding scale-down-deadline annotation to RS '%s': %w", rs.Name, err)
 	}
+	c.recordReplicaSetWrite(rs)
 	c.log.Infof("Set '%s' annotation on '%s' to %s (%s)", v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey, rs.Name, deadline, scaleDownDelaySeconds)
 	return err
+}
+
+// recordReplicaSetWrite remembers the ResourceVersion the API server returned for a write to rs. Every write that
+// a later write is computed from has to be recorded: the scale, the ephemeral metadata, the scale-down-deadline and
+// the full Updates. See staleReplicaSet.
+//
+// The patches with which the ControllerRefManager adopts and releases a ReplicaSet are not recorded, and do not
+// have to be. They change only the ownerReferences, which none of our patches names or is computed from. A
+// reconcile that starts before the informer has delivered one of them sends it a second time at most, and the
+// second one changes nothing. RSControlInterface also returns no object to take a resourceVersion from.
+func (c *reconcilerBase) recordReplicaSetWrite(rs *appsv1.ReplicaSet) {
+	if c.replicaSetVersionTracker == nil || rs == nil {
+		return
+	}
+	c.replicaSetVersionTracker.Record(rs.Namespace+"/"+rs.Name, rs.ResourceVersion)
+}
+
+// forgetReplicaSet drops the record of our last write to a ReplicaSet that has been deleted. staleReplicaSet drops
+// a record once the informer has caught up with the write, which never happens if the ReplicaSet is deleted first.
+func (c *reconcilerBase) forgetReplicaSet(rs *appsv1.ReplicaSet) {
+	if c.replicaSetVersionTracker == nil || rs == nil {
+		return
+	}
+	c.replicaSetVersionTracker.Forget(rs.Namespace + "/" + rs.Name)
+}
+
+// staleReplicaSet returns the first of the given ReplicaSets, as read from the informer, that is older than this
+// controller's last write to it, or nil if the informer has observed all of our writes.
+//
+// The scale, the ephemeral metadata and the scale-down-deadline annotation are written with patches that carry no
+// resourceVersion, so the API server does not reject them when they are computed from an outdated ReplicaSet. This
+// check takes the place of
+// that rejection for the one kind of outdated read the controller can detect itself: a reconcile that starts before
+// the informer has delivered the controller's own previous write. Changes made by others, such as the status
+// updates of the ReplicaSet controller, are not covered and do not need to be: they do not change what the patches
+// write.
+//
+// Only ReplicaSets that are in the informer are compared. A ReplicaSet that was written to and is not in the list is
+// not treated as stale, because that cannot be told apart from a ReplicaSet that has since been deleted.
+//
+// The record of a write is dropped as soon as the informer is seen to have caught up with it, so the tracker holds
+// only the writes that the informer has not delivered yet.
+func (c *reconcilerBase) staleReplicaSet(rsList []*appsv1.ReplicaSet) *appsv1.ReplicaSet {
+	if c.replicaSetVersionTracker == nil {
+		return nil
+	}
+	for _, rs := range rsList {
+		if !c.replicaSetVersionTracker.Observed(rs.Namespace+"/"+rs.Name, rs.ResourceVersion) {
+			return rs
+		}
+	}
+	return nil
+}
+
+// stringMapPatch returns the JSON merge patch that changes the labels or annotations from into to, or nil if they
+// have the same entries. It names the keys whose value changes and, with a null value, the keys that only from has.
+// A key it does not name keeps the value it has on the server.
+func stringMapPatch(from, to map[string]string) map[string]any {
+	patch := map[string]any{}
+	for key, value := range to {
+		if old, ok := from[key]; !ok || old != value {
+			patch[key] = value
+		}
+	}
+	for key := range from {
+		if _, ok := to[key]; !ok {
+			patch[key] = nil
+		}
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	return patch
 }
 
 func (c *Controller) getReplicaSetsForRollouts(r *v1alpha1.Rollout) ([]*appsv1.ReplicaSet, error) {
@@ -94,7 +171,15 @@ func (c *Controller) getReplicaSetsForRollouts(r *v1alpha1.Rollout) ([]*appsv1.R
 		return fresh, nil
 	})
 	cm := controller.NewReplicaSetControllerRefManager(c.replicaSetControl, r, replicaSetSelector, controllerKind, canAdoptFunc)
-	return cm.ClaimReplicaSets(ctx, rsList)
+	rsList, err = cm.ClaimReplicaSets(ctx, rsList)
+	if err != nil {
+		return nil, err
+	}
+	// Create a copy of the object in the informer since Rollout may modify them during the reconciliation
+	for i := range rsList {
+		rsList[i] = rsList[i].DeepCopy()
+	}
+	return rsList, nil
 }
 
 // removeScaleDownDeadlines removes the scale-down-deadline annotation from the new/stable ReplicaSets,
@@ -115,6 +200,26 @@ func (c *rolloutContext) removeScaleDownDeadlines() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// syncNewRSReplicasAnnotation updates the newRS desired-replicas annotation to spec.replicas
+// without changing its scale. It is a no-op when the annotation already matches spec.replicas
+// (ReplicasAnnotationsNeedUpdate returns false). The paths that intentionally hold the newRS at
+// size during an abort scale-down delay must still call this: isScalingEvent() treats a stale
+// desired-replicas annotation on the newRS as an in-progress scaling event and short-circuits
+// every reconcile to syncReplicasOnly(), which never reconciles traffic routing or services.
+// Without the annotation sync, a spec.replicas change (e.g. HPA) mid-abort freezes traffic
+// reconciliation until the scale-down deadline elapses.
+func (c *rolloutContext) syncNewRSReplicasAnnotation() error {
+	if !annotations.ReplicasAnnotationsNeedUpdate(c.newRS, defaults.GetReplicasOrDefault(c.rollout.Spec.Replicas)) {
+		return nil
+	}
+	_, newRS, err := c.scaleReplicaSetAndRecordEvent(c.newRS, *c.newRS.Spec.Replicas)
+	if err != nil {
+		return fmt.Errorf("failed to sync replicas annotations in syncNewRSReplicasAnnotation: %w", err)
+	}
+	c.newRS = newRS
 	return nil
 }
 
@@ -147,6 +252,9 @@ func (c *rolloutContext) reconcileNewReplicaSet() (bool, error) {
 						logCtx := logutil.WithRollout(c.rollout)
 						logCtx.Info("rollout enqueue due to scaleDownDelay")
 						c.enqueueRolloutAfter(c.rollout, remainingTime)
+						if err := c.syncNewRSReplicasAnnotation(); err != nil {
+							return false, fmt.Errorf("failed to sync newRS desired-replicas annotation while waiting for abort scale-down deadline: %w", err)
+						}
 						return false, nil
 					}
 				} else {
@@ -155,8 +263,17 @@ func (c *rolloutContext) reconcileNewReplicaSet() (bool, error) {
 				}
 			}
 		} else if abortScaleDownDelaySeconds != nil {
-			// Don't annotate until need to ensure the stable RS is fully scaled
-			if c.stableRS.Status.AvailableReplicas == *c.rollout.Spec.Replicas {
+			// Sync annotations before addScaleDownDelay's patch so a subsequent update of the
+			// stale newRS object cannot clobber the scale-down-deadline annotation.
+			if err := c.syncNewRSReplicasAnnotation(); err != nil {
+				return false, fmt.Errorf("failed to sync newRS desired-replicas annotation before adding abort scale-down delay: %w", err)
+			}
+			// Don't annotate until the stable RS is fully scaled, i.e. able to serve 100%
+			// of traffic, since the deadline scales the canary to zero unconditionally.
+			// With dynamicStableScale this holds once the abort weight has stepped down to
+			// zero (see GetDesiredCanaryWeight). >= tolerates stable transiently exceeding
+			// spec.Replicas (e.g. HPA scale-in).
+			if c.stableRS.Status.AvailableReplicas >= *c.rollout.Spec.Replicas {
 				err = c.addScaleDownDelay(c.newRS, *abortScaleDownDelaySeconds)
 				if err != nil {
 					return false, err
@@ -175,21 +292,24 @@ func (c *rolloutContext) reconcileNewReplicaSet() (bool, error) {
 
 	revision, _ := replicasetutil.Revision(c.newRS)
 
-	if revision == 1 && c.rollout.Spec.WorkloadRef != nil && c.rollout.Spec.WorkloadRef.ScaleDown == v1alpha1.ScaleDownProgressively {
-		// NOTE: Progressive deployment scaling is designed for one-time migration from Deployment to Rollout.
-		// It only triggers on revision == 1, which has a limitation: if the initial rollout (revision 1) fails
-		// and users fix the issue causing a new revision (revision 2+), the deployment will never be scaled down.
-		// This matches the behavior of scaleDown: onSuccess and may need to be addressed in a future enhancement.
+	if c.rollout.Spec.WorkloadRef != nil && c.rollout.Spec.WorkloadRef.ScaleDown == v1alpha1.ScaleDownProgressively {
+		// When healthy: Scale deployment to 0 to prevent external controllers (HPA/KEDA) from interfering.
+		// This is not limited to revision 1: anything that scales the referenced Deployment back up after
+		// the migration (most commonly a GitOps controller re-applying the Deployment manifest with its
+		// original replica count) would otherwise never be scaled down again, leaving the Rollout and the
+		// Deployment both at full size indefinitely. It also covers the case where revision 1 failed and
+		// the fix landed in revision 2+.
 		//
-		// When healthy: Scale deployment to 0 to prevent external controllers (HPA/KEDA) from interfering
-		// When not healthy: Scale deployment based on rollout's ready replicas to maintain availability
+		// When not healthy: only during the initial migration (revision 1) is the Deployment used to make up
+		// the capacity the Rollout has not taken over yet. On later revisions the stable ReplicaSet already
+		// serves that capacity, so scaling the Deployment up would add capacity instead of preserving it.
 		if c.rollout.Status.Phase == v1alpha1.RolloutPhaseHealthy {
 			var targetScale int32 = 0
 			err = c.scaleDeployment(&targetScale)
 			if err != nil {
 				c.log.Errorf("Failed to scale deployment to 0 during progressive migration: %v", err)
 			}
-		} else {
+		} else if revision == 1 {
 			// scale down the deployment when the rollout has ready replicas or scale up the deployment if rollout fails
 			oldScale := defaults.GetReplicasOrDefault(c.newRS.Spec.Replicas)
 			if c.rollout.Spec.Replicas != nil && (c.rollout.Status.ReadyReplicas > 0 || oldScale > newReplicasCount) {
@@ -219,13 +339,13 @@ func (c *rolloutContext) shouldDelayScaleDownOnAbort() bool {
 		// basic canary should not use this
 		return false
 	}
-	abortDelay, abortDelayWasSet := defaults.GetAbortScaleDownDelaySecondsOrDefault(c.rollout)
+	abortDelay, _ := defaults.GetAbortScaleDownDelaySecondsOrDefault(c.rollout)
 	if abortDelay == nil {
 		// user explicitly set abortScaleDownDelaySeconds: 0, and wishes to leave canary/preview up indefinitely
 		return false
 	}
 	usesDynamicStableScaling := c.rollout.Spec.Strategy.Canary != nil && c.rollout.Spec.Strategy.Canary.DynamicStableScale
-	if usesDynamicStableScaling && !abortDelayWasSet {
+	if usesDynamicStableScaling && !defaults.HasExplicitAbortScaleDownDelay(c.rollout) {
 		// we are using dynamic stable/canary scaling and user did not explicitly set abortScaleDownDelay
 		return false
 	}

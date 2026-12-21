@@ -11,8 +11,12 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
@@ -20,6 +24,9 @@ import (
 	"github.com/argoproj/argo-rollouts/utils/annotations"
 	"github.com/argoproj/argo-rollouts/utils/conditions"
 	"github.com/argoproj/argo-rollouts/utils/hash"
+	logutil "github.com/argoproj/argo-rollouts/utils/log"
+	"github.com/argoproj/argo-rollouts/utils/record"
+	resourceversionutil "github.com/argoproj/argo-rollouts/utils/resourceversion"
 	rolloututil "github.com/argoproj/argo-rollouts/utils/rollout"
 	timeutil "github.com/argoproj/argo-rollouts/utils/time"
 )
@@ -35,6 +42,10 @@ func newBlueGreenRollout(name string, replicas int, revisionHistoryLimit *int32,
 		ActiveService:              activeSvc,
 		PreviewService:             previewSvc,
 		AbortScaleDownDelaySeconds: &abortScaleDownDelaySeconds,
+	}
+	pastTime := metav1.Time{Time: timeutil.MetaNow().Time.Add(time.Second * -10)}
+	rollout.Status.Duration = &v1alpha1.RolloutDurationStatus{
+		RolloutStartedAt: &pastTime,
 	}
 	rollout.Status.CurrentStepHash = conditions.ComputeStepHash(rollout)
 	rollout.Status.CurrentPodHash = hash.ComputePodTemplateHash(&rollout.Spec.Template, rollout.Status.CollisionCount)
@@ -64,10 +75,11 @@ func TestBlueGreenCompletedRolloutRestart(t *testing.T) {
 	rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 	generatedConditions := generateConditionsPatchWithCompletedHealthy(false, conditions.ReplicaSetUpdatedReason, rs, false, "", false, true)
 
-	f.expectCreateReplicaSetAction(rs)
+	f.expectCreateReplicaSetAction(rs)                          // create replica set
+	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r) // update rollout conditions
+	f.expectGetRolloutAction(r)                                 // second reconciliation
 	servicePatchIndex := f.expectPatchServiceAction(previewSvc, rsPodHash)
-	f.expectUpdateReplicaSetAction(rs) // scale up RS
-	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r)
+	f.expectPatchReplicaSetAction(rs) // scale up RS
 	expectedPatchWithoutSubs := `{
 		"status":{
 			"blueGreen" : {
@@ -77,12 +89,15 @@ func TestBlueGreenCompletedRolloutRestart(t *testing.T) {
 			"selector": "foo=bar",
 			"stableRS": "%s",
 			"phase": "Progressing",
-			"message": "more replicas need to be updated"
+			"message": "more replicas need to be updated",
+			"duration": {
+				"completionStatus": "Promoted"
+			}
 		}
 	}`
 	expectedPatch := calculatePatch(r, fmt.Sprintf(expectedPatchWithoutSubs, rsPodHash, generatedConditions, rsPodHash))
 	patchRolloutIndex := f.expectPatchRolloutActionWithPatch(r, expectedPatch)
-	f.run(getKey(r, t))
+	f.runWithSyncs(getKey(r, t), 2)
 
 	f.verifyPatchedService(servicePatchIndex, rsPodHash, "")
 
@@ -95,6 +110,7 @@ func TestBlueGreenCompletedRolloutRestart(t *testing.T) {
 
 	patch := f.getPatchedRollout(patchRolloutIndex)
 	assert.Equal(t, expectedPatch, patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 func TestBlueGreenCreatesReplicaSet(t *testing.T) {
@@ -114,10 +130,11 @@ func TestBlueGreenCreatesReplicaSet(t *testing.T) {
 	rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 	generatedConditions := generateConditionsPatchWithCompleted(false, conditions.ReplicaSetUpdatedReason, rs, false, "", true)
 
-	f.expectCreateReplicaSetAction(rs)
+	f.expectCreateReplicaSetAction(rs)                          // sync 1: create replica set
+	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r) // sync 1: set Progressing condition, then exit early
+	f.expectGetRolloutAction(r)                                 // re-seed between syncs
 	servicePatchIndex := f.expectPatchServiceAction(previewSvc, rsPodHash)
-	f.expectUpdateReplicaSetAction(rs) // scale up RS
-	updatedRolloutIndex := f.expectUpdateRolloutStatusAction(r)
+	f.expectPatchReplicaSetAction(rs) // sync 2: scale up RS
 	expectedPatchWithoutSubs := `{
 		"status":{
 			"blueGreen" : {
@@ -127,12 +144,15 @@ func TestBlueGreenCreatesReplicaSet(t *testing.T) {
 			"selector": "foo=bar",
 			"stableRS": "%s",
 			"phase": "Progressing",
-			"message": "more replicas need to be updated"
+			"message": "more replicas need to be updated",
+			"duration": {
+				"completionStatus": "Promoted"
+			}
 		}
 	}`
 	expectedPatch := calculatePatch(r, fmt.Sprintf(expectedPatchWithoutSubs, rsPodHash, generatedConditions, rsPodHash))
 	patchRolloutIndex := f.expectPatchRolloutActionWithPatch(r, expectedPatch)
-	f.run(getKey(r, t))
+	f.runWithSyncs(getKey(r, t), 2)
 
 	f.verifyPatchedService(servicePatchIndex, rsPodHash, "")
 
@@ -145,6 +165,7 @@ func TestBlueGreenCreatesReplicaSet(t *testing.T) {
 
 	patch := f.getPatchedRollout(patchRolloutIndex)
 	assert.Equal(t, expectedPatch, patch)
+	f.metricsRecorder.AssertNotCalled(t, "EmitRolloutDuration", mock.Anything)
 }
 
 // TestBlueGreenSetPreviewService ensures the preview service is set to the desired ReplicaSet
@@ -187,47 +208,53 @@ func TestBlueGreenProgressDeadlineAbort(t *testing.T) {
 		f := newFixture(t)
 		defer f.Close()
 
-		r := newBlueGreenRollout("foo", 1, nil, "active", "preview")
+		// Established rollout (rs1 is stable and active) with an in-flight update (rs2).
+		// This is not a new deployment: a stable ReplicaSet already exists, so progress-deadline
+		// abort applies to ithe in-flight update that has tmed out.
+		r1 := newBlueGreenRollout("foo", 1, nil, "active", "preview")
 		progressDeadlineSeconds := int32(1)
-		r.Spec.ProgressDeadlineSeconds = &progressDeadlineSeconds
-		r.Spec.ProgressDeadlineAbort = true
+		r1.Spec.ProgressDeadlineSeconds = &progressDeadlineSeconds
+		r1.Spec.ProgressDeadlineAbort = true
+		r2 := bumpVersion(r1)
 
-		f.rolloutLister = append(f.rolloutLister, r)
-		f.objects = append(f.objects, r)
+		rs1 := newReplicaSetWithStatus(r1, 1, 1)
+		rs2 := newReplicaSetWithStatus(r2, 1, 0) // new RS is not yet available, so the update is stuck in-flight
+		rs1PodHash := rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+		rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 
-		rs := newReplicaSetWithStatus(r, 1, 1)
-		r.Status.UpdatedReplicas = 1
-		r.Status.ReadyReplicas = 1
-		r.Status.AvailableReplicas = 1
-
-		rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+		r2.Status.StableRS = rs1PodHash
+		r2.Status.BlueGreen.ActiveSelector = rs1PodHash
+		r2.Status.BlueGreen.PreviewSelector = rs2PodHash
+		r2.Status.UpdatedReplicas = 1
+		r2.Status.ReadyReplicas = 1
+		r2.Status.AvailableReplicas = 1
 
 		var progressingTimeoutCond *v1alpha1.RolloutCondition
 		if isTimeout {
-			msg := fmt.Sprintf("ReplicaSet %q has timed out progressing.", "foo-"+rsPodHash)
+			msg := fmt.Sprintf("ReplicaSet %q has timed out progressing.", "foo-"+rs2PodHash)
 			progressingTimeoutCond = conditions.NewRolloutCondition(v1alpha1.RolloutProgressing, corev1.ConditionFalse, conditions.TimedOutReason, msg)
 		} else {
 			progressingTimeoutCond = conditions.NewRolloutCondition(v1alpha1.RolloutProgressing, corev1.ConditionTrue, conditions.TimedOutReason, conditions.TimedOutReason)
 		}
-		conditions.SetRolloutCondition(&r.Status, *progressingTimeoutCond)
+		conditions.SetRolloutCondition(&r2.Status, *progressingTimeoutCond)
 
-		r.Status.BlueGreen.ActiveSelector = rsPodHash
-		r.Status.BlueGreen.PreviewSelector = rsPodHash
+		f.rolloutLister = append(f.rolloutLister, r2)
+		f.objects = append(f.objects, r2)
 
-		previewSvc := newService("preview", 80, nil, r)
-		selector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rsPodHash}
-		activeSvc := newService("active", 80, selector, r)
+		activeSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}
+		activeSvc := newService("active", 80, activeSelector, r2)
+		previewSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}
+		previewSvc := newService("preview", 80, previewSelector, r2)
 		f.kubeobjects = append(f.kubeobjects, previewSvc, activeSvc)
 		f.serviceLister = append(f.serviceLister, previewSvc, activeSvc)
 
-		f.kubeobjects = append(f.kubeobjects, rs)
-		f.replicaSetLister = append(f.replicaSetLister, rs)
+		f.kubeobjects = append(f.kubeobjects, rs1, rs2)
+		f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
 
-		f.expectPatchServiceAction(previewSvc, rsPodHash)
-		patchIndex := f.expectPatchRolloutAction(r)
-		f.run(getKey(r, t))
+		patchIndex := f.expectPatchRolloutAction(r2)
+		f.run(getKey(r2, t))
 
-		f.verifyPatchedRolloutAborted(patchIndex, "foo-"+rsPodHash)
+		f.verifyPatchedRolloutAborted(patchIndex, "foo-"+rs2PodHash)
 	}
 
 	for _, tc := range tests {
@@ -333,17 +360,19 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				}],
 				"controllerPause": true,
 				"phase": "Paused",
-				"message": "BlueGreenPause"
+				"message": "BlueGreenPause",
+				"duration": {
+					"manualPauseStartedAt": "%s"
+				}
 			}
 		}`
 		now := timeutil.Now().UTC().Format(time.RFC3339)
-		assert.JSONEq(t, calculatePatch(r2, fmt.Sprintf(expectedPatch, v1alpha1.PauseReasonBlueGreenPause, now)), patch)
+		assert.JSONEq(t, calculatePatch(r2, fmt.Sprintf(expectedPatch, v1alpha1.PauseReasonBlueGreenPause, now, now)), patch)
 
 	})
 
 	t.Run("AddPausedConditionWhilePaused", func(t *testing.T) {
 		f := newFixture(t)
-		defer f.Close()
 		defer f.Close()
 
 		r1 := newBlueGreenRollout("foo", 1, nil, "active", "preview")
@@ -356,6 +385,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 
 		r2 = updateBlueGreenRolloutStatus(r2, rs2PodHash, rs1PodHash, rs1PodHash, 1, 1, 2, 1, true, true, false)
+		r2.Status.ObservedGeneration = strconv.Itoa(int(r2.Generation))
 
 		previewSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}
 		previewSvc := newService("preview", 80, previewSelector, r2)
@@ -368,8 +398,9 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
 		f.serviceLister = append(f.serviceLister, previewSvc, activeSvc)
 
+		// The generation is already observed, so the only change is checkPausedConditions adding the
+		// paused/progressing conditions in a single patch (no observedGeneration change).
 		addPauseConditionPatchIndex := f.expectPatchRolloutAction(r2)
-		f.expectPatchRolloutAction(r2)
 		f.run(getKey(r2, t))
 
 		patch := f.getPatchedRollout(addPauseConditionPatchIndex)
@@ -379,7 +410,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 			}
 		}`
 		addedConditions := generateConditionsPatchWithPause(true, conditions.RolloutPausedReason, rs2, true, "", true, false)
-		assert.JSONEq(t, calculatePatch(r2, fmt.Sprintf(expectedPatch, addedConditions)), patch)
+		assert.JSONEq(t, cleanPatch(fmt.Sprintf(expectedPatch, addedConditions)), patch)
 	})
 
 	t.Run("NoActionsAfterPausing", func(t *testing.T) {
@@ -443,6 +474,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 
 		r2 = updateBlueGreenRolloutStatus(r2, rs2PodHash, rs1PodHash, rs1PodHash, 1, 1, 2, 1, false, true, false)
 		now := timeutil.MetaNow()
+		r2.Status.Duration.ManualPauseStartedAt = &metav1.Time{Time: now.Add(time.Second * -5)}
 		r2.Status.PauseConditions = append(r2.Status.PauseConditions, v1alpha1.PauseCondition{
 			Reason:    v1alpha1.PauseReasonInconclusiveAnalysis,
 			StartTime: now,
@@ -561,16 +593,21 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				"controllerPause": null,
 				"selector": "foo=bar,rollouts-pod-template-hash=%s",
 				"phase": "Healthy",
-				"message": null
+				"message": null,
+				"duration": {
+					"completionStatus": "Promoted",
+					"finishedAt": "%s"
+				}
 			}
 		}`
-		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, rs2PodHash))
+		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, rs2PodHash, now.UTC().Format(time.RFC3339)))
 		f.expectPatchServiceAction(activeSvc, rs2PodHash)
 		patchRolloutIndex := f.expectPatchRolloutActionWithPatch(r2, expectedPatch)
 		f.run(getKey(r2, t))
 
 		rolloutPatch := f.getPatchedRolloutWithoutConditions(patchRolloutIndex)
 		assert.Equal(t, expectedPatch, rolloutPatch)
+		f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 	})
 
 	t.Run("NoAutoPromoteAfterDelayTimePassesIfUserPaused", func(t *testing.T) {
@@ -592,6 +629,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		r2.Status.PauseConditions[0].StartTime = before
 		r2.Status.ControllerPause = true
 		r2.Spec.Paused = true
+		r2.Status.Duration.ManualPauseStartedAt = &before
 		progressingCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, rs2, "")
 		conditions.SetRolloutCondition(&r2.Status, progressingCondition)
 
@@ -660,16 +698,22 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				"conditions": %s,
 				"selector": "%s",
 				"phase": "Healthy",
-				"message": null
+				"message": null,
+				"duration": {
+					"completionStatus": "Promoted",
+					"finishedAt": "%s"
+				}
 			}
 		}`
-		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, generatedConditions, newSelector))
+		now := timeutil.MetaNow().UTC().Format(time.RFC3339)
+		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, generatedConditions, newSelector, now))
 		patchIndex := f.expectPatchRolloutActionWithPatch(r2, expectedPatch)
 		f.run(getKey(r2, t))
 		f.verifyPatchedService(servicePatchIndex, rs2PodHash, "")
 
 		rolloutPatch := f.getPatchedRollout(patchIndex)
 		assert.Equal(t, expectedPatch, rolloutPatch)
+		f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 	})
 
 	t.Run("PauseWhenAutoPromotionEnabledIsFalse", func(t *testing.T) {
@@ -709,10 +753,13 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				}],
 				"controllerPause": true,
 				"phase": "Paused",
-				"message": "BlueGreenPause"
+				"message": "BlueGreenPause",
+				"duration": {
+					"manualPauseStartedAt": "%s"
+				}
 			}
 		}`
-		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, v1alpha1.PauseReasonBlueGreenPause, now))
+		expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, v1alpha1.PauseReasonBlueGreenPause, now, now))
 		patchIndex := f.expectPatchRolloutActionWithPatch(r2, expectedPatch)
 		f.run(getKey(r2, t))
 
@@ -752,13 +799,18 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				"conditions": %s,
 				"selector": "%s",
 				"phase": "Healthy",
-				"message": null
+				"message": null,
+				"duration": {
+					"completionStatus": "Promoted",
+					"finishedAt": "%s"
+				}
 			}
 		}`
 
 		generateConditions := generateConditionsPatchWithCompleted(true, conditions.ReplicaSetUpdatedReason, rs1, false, "", true)
 		newSelector := metav1.FormatLabelSelector(rs1.Spec.Selector)
-		expectedPatch := calculatePatch(r1, fmt.Sprintf(expectedPatchWithoutSubs, rs1PodHash, rs1PodHash, generateConditions, newSelector))
+		now := timeutil.MetaNow().UTC().Format(time.RFC3339)
+		expectedPatch := calculatePatch(r1, fmt.Sprintf(expectedPatchWithoutSubs, rs1PodHash, rs1PodHash, generateConditions, newSelector, now))
 		patchRolloutIndex := f.expectPatchRolloutActionWithPatch(r1, expectedPatch)
 		f.run(getKey(r1, t))
 
@@ -766,6 +818,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 
 		rolloutPatch := f.getPatchedRollout(patchRolloutIndex)
 		assert.Equal(t, expectedPatch, rolloutPatch)
+		f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 	})
 
 	t.Run("ContinueAfterUnpaused", func(t *testing.T) {
@@ -775,6 +828,7 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		r1 := newBlueGreenRollout("foo", 1, nil, "active", "preview")
 		r1.Spec.Strategy.BlueGreen.AutoPromotionEnabled = ptr.To[bool](false)
 		r2 := bumpVersion(r1)
+		r2.Status.ObservedGeneration = strconv.Itoa(int(r2.Generation))
 
 		rs1 := newReplicaSetWithStatus(r1, 1, 1)
 		rs2 := newReplicaSetWithStatus(r2, 1, 1)
@@ -788,6 +842,8 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		conditions.SetRolloutCondition(&r2.Status, completedCondition)
 		pausedCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, rs2, "")
 		conditions.SetRolloutCondition(&r2.Status, pausedCondition)
+		pausedDuration := int64(5)
+		r2.Status.Duration.ManualPauseStartedAt = &metav1.Time{Time: timeutil.MetaNow().Add(time.Second * -1 * time.Duration(pausedDuration))}
 
 		activeSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}
 		activeSvc := newService("active", 80, activeSelector, r2)
@@ -802,8 +858,9 @@ func TestBlueGreenHandlePause(t *testing.T) {
 
 		servicePatchIndex := f.expectPatchServiceAction(activeSvc, rs2PodHash)
 		unpausePatchIndex := f.expectPatchRolloutAction(r2)
+		f.expectGetRolloutAction(r2) // second reconciliation
 		patchRolloutIndex := f.expectPatchRolloutAction(r2)
-		f.run(getKey(r2, t))
+		f.runWithSyncs(getKey(r2, t), 2)
 
 		f.verifyPatchedService(servicePatchIndex, rs2PodHash, "")
 		unpausePatch := f.getPatchedRollout(unpausePatchIndex)
@@ -813,13 +870,23 @@ func TestBlueGreenHandlePause(t *testing.T) {
 		unpauseConditions := fmt.Sprintf("[%s, %s, %s]", availableCondition, compCondition, progressingCondition)
 		expectedUnpausePatch := `{
 			"status": {
-				"conditions": %s
+				"conditions": %s,
+				"duration": {
+					"totalManualPauseDurationSeconds": %d,
+					"manualPauseStartedAt": null
+				}
 			}
 		}`
-		assert.JSONEq(t, calculatePatch(r2, fmt.Sprintf(expectedUnpausePatch, unpauseConditions)), unpausePatch)
+		assert.JSONEq(t, cleanPatch(fmt.Sprintf(expectedUnpausePatch, unpauseConditions, pausedDuration)), unpausePatch)
 
-		generatedConditions := generateConditionsPatchWithCompleted(true, conditions.ReplicaSetUpdatedReason, rs2, true, "", true)
-		expected2ndPatchWithoutSubs := `{
+		// By the second reconciliation the rollout has fully promoted to the new ReplicaSet
+		// and become healthy. observedGeneration was already persisted in the unpause patch.
+		_, available2ndCondition := newAvailableCondition(true)
+		_, healthy2ndCondition := newHealthyCondition(true)
+		_, progressing2ndCondition := newProgressingCondition(conditions.NewRSAvailableReason, rs2, "")
+		_, completed2ndCondition := newCompletedCondition(true)
+		generatedConditions := fmt.Sprintf("[%s, %s, %s, %s]", available2ndCondition, healthy2ndCondition, progressing2ndCondition, completed2ndCondition)
+		expectedPatchWithoutSubs := `{
 			"status": {
 				"blueGreen": {
 					"activeSelector": "%s"
@@ -829,13 +896,18 @@ func TestBlueGreenHandlePause(t *testing.T) {
 				"conditions": %s,
 				"selector": "%s",
 				"phase": "Healthy",
-				"message": null
+				"message": null,
+				"duration": {
+					"finishedAt": "%s",
+					"completionStatus": "Promoted"
+				}
 			}
 		}`
+		now := timeutil.MetaNow().UTC().Format(time.RFC3339)
 		newSelector := metav1.FormatLabelSelector(rs2.Spec.Selector)
-		expected2ndPatch := calculatePatch(r2, fmt.Sprintf(expected2ndPatchWithoutSubs, rs2PodHash, rs2PodHash, generatedConditions, newSelector))
-		rollout2ndPatch := f.getPatchedRollout(patchRolloutIndex)
-		assert.Equal(t, expected2ndPatch, rollout2ndPatch)
+		expectedPatch := cleanPatch(fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, generatedConditions, newSelector, now))
+		rolloutPatch := f.getPatchedRollout(patchRolloutIndex)
+		assert.Equal(t, expectedPatch, rolloutPatch)
 	})
 }
 
@@ -876,13 +948,19 @@ func TestBlueGreenAddScaleDownDelayToPreviousActiveReplicaSet(t *testing.T) {
 			"conditions": %s,
 			"selector": "%s",
 			"phase": "Healthy",
-			"message": null
+			"message": null,
+			"duration": {
+				"finishedAt": "%s",
+				"completionStatus": "Promoted"
+			}
 		}
 	}`
+	now := timeutil.MetaNow().UTC().Format(time.RFC3339)
 	newSelector := metav1.FormatLabelSelector(rs2.Spec.Selector)
 	expectedCondition := generateConditionsPatchWithCompleted(true, conditions.ReplicaSetUpdatedReason, rs2, true, "", true)
-	expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, expectedCondition, newSelector))
+	expectedPatch := calculatePatch(r2, fmt.Sprintf(expectedPatchWithoutSubs, rs2PodHash, rs2PodHash, expectedCondition, newSelector, now))
 	assert.Equal(t, expectedPatch, patch)
+	f.metricsRecorder.AssertNumberOfCalls(t, "EmitRolloutDuration", 1)
 }
 
 func TestBlueGreenRolloutStatusHPAStatusFieldsActiveSelectorSet(t *testing.T) {
@@ -1005,8 +1083,8 @@ func TestBlueGreenRolloutScaleUpdateActiveRS(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, previewSvc, activeSvc)
 	f.serviceLister = append(f.serviceLister, activeSvc, previewSvc)
 
-	f.expectUpdateReplicaSetAction(rs1)
-	f.expectUpdateReplicaSetAction(rs2)
+	f.expectPatchReplicaSetAction(rs1)
+	f.expectPatchReplicaSetAction(rs2)
 	f.expectPatchRolloutAction(r1)
 
 	f.run(getKey(r2, t))
@@ -1044,8 +1122,8 @@ func TestBlueGreenRolloutScaleUpdateStableRS(t *testing.T) {
 	// Actually update the replicas now that we are in the desired state (old RS is stable and new is active)
 	r2.Spec.Replicas = ptr.To[int32](2)
 
-	f.expectUpdateReplicaSetAction(rs1)
-	f.expectUpdateReplicaSetAction(rs2)
+	f.expectPatchReplicaSetAction(rs1)
+	f.expectPatchReplicaSetAction(rs2)
 	f.run(getKey(r2, t))
 }
 
@@ -1074,10 +1152,11 @@ func TestBlueGreenStableRSReconciliationShouldNotScaleOnFirstTimeRollout(t *test
 	rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 	generatedConditions := generateConditionsPatchWithCompleted(false, conditions.ReplicaSetUpdatedReason, rs, false, "", true)
 
-	f.expectCreateReplicaSetAction(rs)
-	f.expectPatchServiceAction(previewSvc, rsPodHash)
-	f.expectUpdateReplicaSetAction(rs) // scale up RS
-	f.expectUpdateRolloutStatusAction(r)
+	f.expectCreateReplicaSetAction(rs)                // sync 1: create RS
+	f.expectUpdateRolloutStatusAction(r)              // sync 1: update conditions
+	f.expectGetRolloutAction(r)                       // re-seed between syncs
+	f.expectPatchServiceAction(previewSvc, rsPodHash) // sync 2
+	f.expectPatchReplicaSetAction(rs)                 // sync 2: scale up RS
 	expectedPatchWithoutSubs := `{
 		"status":{
 			"blueGreen" : {
@@ -1091,8 +1170,8 @@ func TestBlueGreenStableRSReconciliationShouldNotScaleOnFirstTimeRollout(t *test
 		}
 	}`
 	expectedPatch := calculatePatch(r, fmt.Sprintf(expectedPatchWithoutSubs, rsPodHash, generatedConditions, rsPodHash))
-	f.expectPatchRolloutActionWithPatch(r, expectedPatch)
-	f.run(getKey(r, t))
+	f.expectPatchRolloutActionWithPatch(r, expectedPatch) // sync 2: patch status
+	f.runWithSyncs(getKey(r, t), 2)
 
 	logMessage := buf.String()
 	assert.True(t, strings.Contains(logMessage, "msg=\"Stable ReplicaSet doesn't exist and hence no reconciliation is required.\""), logMessage)
@@ -1187,7 +1266,7 @@ func TestPreviewReplicaCountHandleScaleUpPreviewCheckPoint(t *testing.T) {
 		f.kubeobjects = append(f.kubeobjects, activeSvc)
 		f.serviceLister = append(f.serviceLister, activeSvc)
 
-		f.expectUpdateReplicaSetAction(rs1)
+		f.expectPatchReplicaSetAction(rs1)
 		f.expectPatchRolloutAction(r2)
 		f.run(getKey(r2, t))
 	})
@@ -1222,11 +1301,11 @@ func TestBlueGreenRolloutIgnoringScalingUsePreviewRSCount(t *testing.T) {
 	f.kubeobjects = append(f.kubeobjects, previewSvc, activeSvc)
 	f.serviceLister = append(f.serviceLister, activeSvc, previewSvc)
 
-	rs2idx := f.expectUpdateReplicaSetAction(rs2)
+	rs2idx := f.expectPatchReplicaSetAction(rs2)
 	f.expectPatchRolloutAction(r1)
 
 	f.run(getKey(r2, t))
-	rs2Updated := f.getUpdatedReplicaSet(rs2idx)
+	rs2Updated := f.getPatchedReplicaSet(rs2idx)
 	assert.Equal(t, int32(3), *rs2Updated.Spec.Replicas)
 	assert.Equal(t, "2", rs2Updated.Annotations[annotations.DesiredReplicasAnnotation])
 }
@@ -1272,35 +1351,39 @@ func TestBlueGreenRolloutCompletedFalse(t *testing.T) {
 	f := newFixture(t)
 	defer f.Close()
 
-	r1 := newBlueGreenRollout("foo", 1, nil, "bar", "")
-	completedCondition, _ := newHealthyCondition(true)
-	conditions.SetRolloutCondition(&r1.Status, completedCondition)
+	// A blue-green rollout waiting for promotion
+	r1 := newBlueGreenRollout("foo", 1, nil, "active", "preview")
+	r1.Spec.Strategy.BlueGreen.AutoPromotionEnabled = ptr.To(false)
 
 	r2 := bumpVersion(r1)
+	rs1 := newReplicaSetWithStatus(r1, 1, 1)
 	rs2 := newReplicaSetWithStatus(r2, 1, 1)
-	progressingCondition, _ := newProgressingCondition(conditions.RolloutPausedReason, rs2, "")
-	conditions.SetRolloutCondition(&r2.Status, progressingCondition)
-	pausedCondition, _ := newPausedCondition(true)
-	conditions.SetRolloutCondition(&r2.Status, pausedCondition)
-	availableCondition, _ := newAvailableCondition(true)
-	conditions.SetRolloutCondition(&r2.Status, availableCondition)
-
-	f.kubeobjects = append(f.kubeobjects, rs2)
-	f.replicaSetLister = append(f.replicaSetLister, rs2)
+	rs1PodHash := rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 	rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
 
-	serviceSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}
-	s := newService("bar", 80, serviceSelector, r2)
-	f.kubeobjects = append(f.kubeobjects, s)
+	activeSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs1PodHash}
+	activeSvc := newService("active", 80, activeSelector, r2)
+	previewSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}
+	previewSvc := newService("preview", 80, previewSelector, r2)
 
-	r2 = updateBlueGreenRolloutStatus(r2, "", rs2PodHash, rs2PodHash, 1, 1, 1, 1, true, false, false)
+	r2 = updateBlueGreenRolloutStatus(r2, rs2PodHash, rs1PodHash, rs1PodHash, 1, 1, 2, 1, true, true, true)
 	r2.Status.ObservedGeneration = strconv.Itoa(int(r2.Generation))
 
+	// Configure the rollout as already healthy and paused waiting for promotion
+	healthyCondition, _ := newHealthyCondition(true)
+	conditions.SetRolloutCondition(&r2.Status, healthyCondition)
+	progressingCondition := conditions.NewRolloutCondition(v1alpha1.RolloutProgressing, corev1.ConditionUnknown, conditions.RolloutPausedReason, conditions.RolloutPausedMessage)
+	conditions.SetRolloutCondition(&r2.Status, *progressingCondition)
+	pausedCondition, _ := newPausedCondition(true)
+	conditions.SetRolloutCondition(&r2.Status, pausedCondition)
+
+	f.kubeobjects = append(f.kubeobjects, rs1, rs2, activeSvc, previewSvc)
+	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
+	f.serviceLister = append(f.serviceLister, activeSvc, previewSvc)
 	f.rolloutLister = append(f.rolloutLister, r2)
 	f.objects = append(f.objects, r2)
-	f.serviceLister = append(f.serviceLister, s)
 
-	patchIndex := f.expectPatchRolloutAction(r1)
+	patchIndex := f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
 
 	patch := f.getPatchedRollout(patchIndex)
@@ -1308,9 +1391,13 @@ func TestBlueGreenRolloutCompletedFalse(t *testing.T) {
 	err := json.Unmarshal([]byte(patch), &rolloutPatch)
 	assert.NoError(t, err)
 
-	index := len(rolloutPatch.Status.Conditions) - 3
-	assert.Equal(t, v1alpha1.RolloutHealthy, rolloutPatch.Status.Conditions[index].Type)
-	assert.Equal(t, corev1.ConditionFalse, rolloutPatch.Status.Conditions[index].Status)
+	healthyCond := conditions.GetRolloutCondition(rolloutPatch.Status, v1alpha1.RolloutHealthy)
+	assert.NotNil(t, healthyCond)
+	assert.Equal(t, corev1.ConditionFalse, healthyCond.Status)
+
+	completedCond := conditions.GetRolloutCondition(rolloutPatch.Status, v1alpha1.RolloutCompleted)
+	assert.NotNil(t, completedCond)
+	assert.Equal(t, corev1.ConditionFalse, completedCond.Status)
 }
 
 func TestBlueGreenUnableToReadScaleDownAt(t *testing.T) {
@@ -1336,10 +1423,10 @@ func TestBlueGreenUnableToReadScaleDownAt(t *testing.T) {
 	f.objects = append(f.objects, r2)
 	f.serviceLister = append(f.serviceLister, s)
 
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)
 	patchIndex := f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(0), *updatedRS.Spec.Replicas)
 	patch := f.getPatchedRollout(patchIndex)
 
@@ -1406,16 +1493,59 @@ func TestBlueGreenReadyToScaleDownOldReplica(t *testing.T) {
 	f.objects = append(f.objects, r2)
 	f.serviceLister = append(f.serviceLister, s)
 
-	updatedRSIndex := f.expectUpdateReplicaSetAction(rs2)
+	updatedRSIndex := f.expectPatchReplicaSetAction(rs2)
 	patchIndex := f.expectPatchRolloutAction(r2)
 	f.run(getKey(r2, t))
-	updatedRS := f.getUpdatedReplicaSet(updatedRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updatedRSIndex)
 	assert.Equal(t, int32(0), *updatedRS.Spec.Replicas)
-	assert.Equal(t, "", updatedRS.Annotations[v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey])
+	// A merge patch removes an annotation by naming it with a null value.
+	assert.Contains(t, f.getReplicaSetScalePatch(updatedRSIndex), fmt.Sprintf(`"%s":null`, v1alpha1.DefaultReplicaSetScaleDownDeadlineAnnotationKey))
 
 	patch := f.getPatchedRollout(patchIndex)
 	//TODO: fix
 	expectedPatch := calculatePatch(r2, OnlyObservedGenerationPatch)
+	assert.Equal(t, expectedPatch, patch)
+}
+
+// TestBlueGreenClearsCanaryWeights verifies that traffic weights recorded while the rollout used
+// the canary strategy are cleared once it uses blue-green. Otherwise the canary's stable
+// ReplicaSet stays "referenced" and is never scaled down (issue #4223).
+func TestBlueGreenClearsCanaryWeights(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	r1 := newBlueGreenRollout("foo", 1, nil, "bar", "")
+	r2 := bumpVersion(r1)
+
+	rs1 := newReplicaSetWithStatus(r1, 1, 1)
+	rs2 := newReplicaSetWithStatus(r2, 1, 1)
+	rs1PodHash := rs1.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	rs2PodHash := rs2.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+
+	serviceSelector := map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rs2PodHash}
+	s := newService("bar", 80, serviceSelector, r2)
+	f.kubeobjects = append(f.kubeobjects, s, rs1, rs2)
+	f.replicaSetLister = append(f.replicaSetLister, rs1, rs2)
+
+	r2 = updateBlueGreenRolloutStatus(r2, "", rs2PodHash, rs2PodHash, 1, 1, 2, 1, false, true, true)
+	r2.Status.Canary.Weights = &v1alpha1.TrafficWeights{
+		Canary: v1alpha1.WeightDestination{PodTemplateHash: rs1PodHash},
+		Stable: v1alpha1.WeightDestination{Weight: 100, PodTemplateHash: rs1PodHash},
+	}
+	f.rolloutLister = append(f.rolloutLister, r2)
+	f.objects = append(f.objects, r2)
+	f.serviceLister = append(f.serviceLister, s)
+
+	patchIndex := f.expectPatchRolloutAction(r2)
+	f.run(getKey(r2, t))
+
+	patch := f.getPatchedRollout(patchIndex)
+	expectedPatch := calculatePatch(r2, `{
+		"status": {
+			"observedGeneration": "",
+			"canary": {"weights": null}
+		}
+	}`)
 	assert.Equal(t, expectedPatch, patch)
 }
 
@@ -1489,7 +1619,7 @@ func TestBlueGreenScaleDownLimit(t *testing.T) {
 	f.objects = append(f.objects, r3)
 	f.serviceLister = append(f.serviceLister, s)
 
-	updateRSIndex := f.expectUpdateReplicaSetAction(rs1)
+	updateRSIndex := f.expectPatchReplicaSetAction(rs1)
 	patchIndex := f.expectPatchRolloutAction(r3)
 	f.run(getKey(r3, t))
 
@@ -1497,7 +1627,7 @@ func TestBlueGreenScaleDownLimit(t *testing.T) {
 	expectedPatch := calculatePatch(r3, OnlyObservedGenerationPatch)
 	assert.Equal(t, expectedPatch, patch)
 
-	updatedRS := f.getUpdatedReplicaSet(updateRSIndex)
+	updatedRS := f.getPatchedReplicaSet(updateRSIndex)
 	assert.Equal(t, int32(0), *updatedRS.Spec.Replicas)
 	assert.Equal(t, rs1.Name, updatedRS.Name)
 }
@@ -1541,7 +1671,7 @@ func TestBlueGreenAbort(t *testing.T) {
 			"selector": "foo=bar,rollouts-pod-template-hash=%s",
 			"phase": "Degraded",
 			"message": "%s: %s"
-		}	
+		}
 	}`, rs1PodHash, expectedConditions, rs1PodHash, conditions.RolloutAbortedReason, fmt.Sprintf(conditions.RolloutAbortedMessage, 2))
 	patch := f.getPatchedRollout(patchIndex)
 	assert.JSONEq(t, calculatePatch(r2, expectedPatch), patch)
@@ -1655,4 +1785,98 @@ func TestBlueGreenAddScaleDownDelay(t *testing.T) {
 	f.run(getKey(r2, t))
 
 	f.verifyPatchedReplicaSet(rs1Patch, 30)
+}
+
+// Once a blue-green Rollout is fully promoted, its stable ReplicaSet is also its new ReplicaSet, and both
+// reconcileBlueGreenStableReplicaSet and reconcileNewReplicaSet scale it. A change of spec.replicas must be sent, and
+// reported, once.
+func TestBlueGreenFullyPromotedScalesReplicaSetOnce(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	r := newBlueGreenRollout("foo", 1, nil, "active", "")
+	rs := newReplicaSetWithStatus(r, 1, 1)
+	rsPodHash := rs.Labels[v1alpha1.DefaultRolloutUniqueLabelKey]
+	r = updateBlueGreenRolloutStatus(r, "", rsPodHash, rsPodHash, 1, 1, 1, 1, false, true, true)
+	r.Spec.Replicas = ptr.To[int32](2)
+	activeSvc := newService("active", 80, map[string]string{v1alpha1.DefaultRolloutUniqueLabelKey: rsPodHash}, r)
+
+	f.kubeobjects = append(f.kubeobjects, rs, activeSvc)
+	f.replicaSetLister = append(f.replicaSetLister, rs)
+	f.serviceLister = append(f.serviceLister, activeSvc)
+	f.rolloutLister = append(f.rolloutLister, r)
+	f.objects = append(f.objects, r)
+
+	scaleIndex := f.expectPatchReplicaSetAction(rs)
+	f.expectPatchRolloutAction(r)
+	f.run(getKey(r, t))
+
+	assert.Equal(t, int32(2), *f.getPatchedReplicaSet(scaleIndex).Spec.Replicas)
+	scalingEvents := 0
+	for _, event := range f.events {
+		if event == conditions.ScalingReplicaSetReason {
+			scalingEvents++
+		}
+	}
+	assert.Equal(t, 1, scalingEvents, "events: %v", f.events)
+}
+
+// When the stable ReplicaSet is also the new one, c.newRS can be a newer copy of it than c.stableRS: rolloutBlueGreen
+// takes c.newRS from syncReplicaSetRevision, which returns the ReplicaSet as the API server stored it after an
+// update. reconcileBlueGreenStableReplicaSet must scale that copy and must not put the older one in its place.
+func TestReconcileBlueGreenStableReplicaSetKeepsNewerCopyOfNewRS(t *testing.T) {
+	newContext := func(t *testing.T, rolloutReplicas int) (*rolloutContext, *k8sfake.Clientset, *appsv1.ReplicaSet, *appsv1.ReplicaSet) {
+		t.Helper()
+		ro := newBlueGreenRollout("foo", rolloutReplicas, nil, "active", "")
+		// The copy from the informer, read at the start of the reconcile.
+		cached := newReplicaSetWithStatus(ro, 1, 1)
+		cached.ResourceVersion = "100"
+		// The copy syncReplicaSetRevision returned after it bumped the revision, which is also what the API has.
+		synced := cached.DeepCopy()
+		synced.ResourceVersion = "101"
+		synced.Annotations[annotations.RevisionAnnotation] = "4"
+		kubeclient := k8sfake.NewSimpleClientset(synced.DeepCopy())
+		roCtx := &rolloutContext{
+			log:      logutil.WithRollout(ro),
+			rollout:  ro,
+			stableRS: cached,
+			newRS:    synced,
+			reconcilerBase: reconcilerBase{
+				kubeclientset:            kubeclient,
+				recorder:                 record.NewFakeEventRecorder(),
+				replicaSetVersionTracker: resourceversionutil.NewTracker(),
+			},
+			pauseContext: &pauseContext{rollout: ro},
+		}
+		return roCtx, kubeclient, cached, synced
+	}
+
+	t.Run("nothing to scale", func(t *testing.T) {
+		roCtx, kubeclient, _, synced := newContext(t, 1)
+
+		require.NoError(t, roCtx.reconcileBlueGreenStableReplicaSet())
+
+		assert.Empty(t, kubeclient.Actions())
+		assert.Same(t, synced, roCtx.newRS, "c.newRS must stay the newer copy")
+		assert.Same(t, synced, roCtx.stableRS)
+	})
+	t.Run("scaled", func(t *testing.T) {
+		roCtx, kubeclient, _, synced := newContext(t, 2)
+
+		require.NoError(t, roCtx.reconcileBlueGreenStableReplicaSet())
+
+		require.Len(t, kubeclient.Actions(), 1)
+		patch, ok := kubeclient.Actions()[0].(core.PatchAction)
+		require.True(t, ok, "expected a patch, got %s", kubeclient.Actions()[0].GetVerb())
+		assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"%s"},"spec":{"replicas":2}}`, synced.UID), string(patch.GetPatch()))
+		// Both are the ReplicaSet as the API has it after the scale: scaled, and with the newer revision.
+		assert.Same(t, roCtx.newRS, roCtx.stableRS)
+		assert.Equal(t, int32(2), *roCtx.newRS.Spec.Replicas)
+		assert.Equal(t, "4", roCtx.newRS.Annotations[annotations.RevisionAnnotation])
+		// reconcileNewReplicaSet, which runs next, has nothing left to scale.
+		scaled, err := roCtx.reconcileNewReplicaSet()
+		require.NoError(t, err)
+		assert.False(t, scaled)
+		assert.Len(t, kubeclient.Actions(), 1)
+	})
 }

@@ -105,6 +105,7 @@ func (o *ListOptions) PrintRolloutTable(roList *v1alpha1.RolloutList) error {
 // PrintRolloutUpdates watches for changes to rollouts and prints the updates
 func (o *ListOptions) PrintRolloutUpdates(ctx context.Context, rolloutIf argoprojv1alpha1.RolloutInterface, roList *v1alpha1.RolloutList) error {
 	w := tabwriter.NewWriter(o.Out, 0, 0, 2, ' ', 0)
+	defer w.Flush()
 
 	opts := o.ListOptions()
 	opts.ResourceVersion = roList.ListMeta.ResourceVersion
@@ -117,7 +118,7 @@ func (o *ListOptions) PrintRolloutUpdates(ctx context.Context, rolloutIf argopro
 	ticker := time.NewTicker(500 * time.Millisecond)
 
 	// prevLines remembers the most recent rollout lines we printed, so that we only print new lines
-	// when they have have changed in a meaningful way
+	// when they have changed in a meaningful way
 	prevLines := make(map[infoKey]rolloutInfo)
 	for _, ro := range roList.Items {
 		roLine := newRolloutInfo(ro)

@@ -3,13 +3,16 @@ package metrics
 import (
 	"net/http"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/argoproj/argo-rollouts/utils/defaults"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 	registry "k8s.io/component-base/metrics/legacyregistry"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	// make sure to register workqueue prometheus metrics
 	_ "k8s.io/component-base/metrics/prometheus/workqueue"
@@ -22,6 +25,10 @@ import (
 
 type MetricsServer struct {
 	*http.Server
+
+	// registry is exposed to in-package tests (e.g. testutil.GatherAndCompare);
+	// it is deliberately unexported to keep it out of the public API.
+	registry                  *prometheus.Registry
 	reconcileRolloutHistogram *prometheus.HistogramVec
 	errorRolloutCounter       *prometheus.CounterVec
 
@@ -30,10 +37,18 @@ type MetricsServer struct {
 
 	reconcileAnalysisRunHistogram *prometheus.HistogramVec
 	errorAnalysisRunCounter       *prometheus.CounterVec
-	successNotificationCounter    *prometheus.CounterVec
-	errorNotificationCounter      *prometheus.CounterVec
-	sendNotificationRunHistogram  *prometheus.HistogramVec
-	k8sRequestsCounter            *K8sRequestsCountProvider
+
+	reconcileRolloutPluginHistogram *prometheus.HistogramVec
+	errorRolloutPluginCounter       *prometheus.CounterVec
+
+	successNotificationCounter   *prometheus.CounterVec
+	errorNotificationCounter     *prometheus.CounterVec
+	sendNotificationRunHistogram *prometheus.HistogramVec
+	k8sRequestsCounter           *K8sRequestsCountProvider
+
+	rolloutDurationTotal       *prometheus.HistogramVec
+	rolloutDurationProgression *prometheus.HistogramVec
+	rolloutDurationManualPause *prometheus.HistogramVec
 }
 
 const (
@@ -58,6 +73,7 @@ type ServerConfig struct {
 	AnalysisTemplateLister        rolloutlister.AnalysisTemplateLister
 	ClusterAnalysisTemplateLister rolloutlister.ClusterAnalysisTemplateLister
 	ExperimentLister              rolloutlister.ExperimentLister
+	RolloutPluginLister           rolloutlister.RolloutPluginLister
 	K8SRequestProvider            *K8sRequestsCountProvider
 }
 
@@ -67,11 +83,42 @@ func NewMetricsServer(cfg ServerConfig) *MetricsServer {
 
 	reg := prometheus.NewRegistry()
 
+	// Create new instances of duration metrics for test isolation
+	rolloutDurationTotal := prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "rollout_duration_seconds",
+			Help:    "Total wall-clock time for a rollout from start to completion/abort/supersede",
+			Buckets: []float64{30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 28800},
+		},
+		[]string{"status"},
+	)
+
+	rolloutDurationProgression := prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "rollout_progression_duration_seconds",
+			Help:    "Active progression time for a rollout (excluding manual pause time)",
+			Buckets: []float64{30, 60, 120, 300, 600, 900, 1800, 3600},
+		},
+		[]string{"status"},
+	)
+
+	rolloutDurationManualPause := prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "rollout_manual_pause_duration_seconds",
+			Help:    "Time spent in manual pause waiting for human intervention",
+			Buckets: []float64{0, 60, 300, 600, 1800, 3600, 7200, 14400, 28800},
+		},
+		[]string{"status"},
+	)
+
 	if cfg.RolloutLister != nil {
 		reg.MustRegister(NewRolloutCollector(cfg.RolloutLister))
 	}
 	if cfg.ExperimentLister != nil {
 		reg.MustRegister(NewExperimentCollector(cfg.ExperimentLister))
+	}
+	if cfg.RolloutPluginLister != nil {
+		reg.MustRegister(NewRolloutPluginCollector(cfg.RolloutPluginLister))
 	}
 	reg.MustRegister(NewAnalysisRunCollector(cfg.AnalysisRunLister, cfg.AnalysisTemplateLister, cfg.ClusterAnalysisTemplateLister))
 	cfg.K8SRequestProvider.MustRegister(reg)
@@ -80,6 +127,9 @@ func NewMetricsServer(cfg ServerConfig) *MetricsServer {
 	reg.MustRegister(MetricRolloutEventsTotal)
 	reg.MustRegister(MetricExperimentReconcile)
 	reg.MustRegister(MetricExperimentReconcileError)
+	reg.MustRegister(MetricRolloutPluginReconcile)
+	reg.MustRegister(MetricRolloutPluginReconcileError)
+	reg.MustRegister(MetricRolloutPluginEventsTotal)
 	reg.MustRegister(MetricAnalysisRunReconcile)
 	reg.MustRegister(MetricAnalysisRunReconcileError)
 	reg.MustRegister(MetricNotificationSuccessTotal)
@@ -87,6 +137,9 @@ func NewMetricsServer(cfg ServerConfig) *MetricsServer {
 	reg.MustRegister(MetricNotificationSend)
 	reg.MustRegister(MetricVersionGauge)
 	reg.MustRegister(buildInfo)
+	reg.MustRegister(rolloutDurationTotal)
+	reg.MustRegister(rolloutDurationProgression)
+	reg.MustRegister(rolloutDurationManualPause)
 
 	recordBuildInfo()
 
@@ -95,12 +148,24 @@ func NewMetricsServer(cfg ServerConfig) *MetricsServer {
 		reg,
 		// contains process, golang and controller workqueues metrics
 		registry.DefaultGatherer,
+		// contains controller-runtime's built-in metrics. The RolloutPlugin manager runs with its own metrics
+		// server disabled (BindAddress "0") and shares this endpoint, so its
+		// controller_runtime_* metrics are only exposed by gathering this registry here.
+		//
+		// controller-runtime's registry also auto-registers the default Go runtime
+		// (go_*) and process (process_*) collectors, which are already provided by
+		// registry.DefaultGatherer above. Gathering both unfiltered makes
+		// prometheus.Gatherers.Gather() fail the entire scrape with duplicate-series
+		// errors, so we wrap it to expose only the controller_runtime_* families it
+		// uniquely owns.
+		filteredGatherer(ctrlmetrics.Registry, "controller_runtime_"),
 	}, promhttp.HandlerOpts{}))
 	return &MetricsServer{
 		Server: &http.Server{
 			Addr:    cfg.Addr,
 			Handler: mux,
 		},
+		registry:                  reg,
 		reconcileRolloutHistogram: MetricRolloutReconcile,
 		errorRolloutCounter:       MetricRolloutReconcileError,
 
@@ -109,12 +174,41 @@ func NewMetricsServer(cfg ServerConfig) *MetricsServer {
 
 		reconcileAnalysisRunHistogram: MetricAnalysisRunReconcile,
 		errorAnalysisRunCounter:       MetricAnalysisRunReconcileError,
-		successNotificationCounter:    MetricNotificationSuccessTotal,
-		errorNotificationCounter:      MetricNotificationFailedTotal,
-		sendNotificationRunHistogram:  MetricNotificationSend,
+
+		reconcileRolloutPluginHistogram: MetricRolloutPluginReconcile,
+		errorRolloutPluginCounter:       MetricRolloutPluginReconcileError,
+
+		successNotificationCounter:   MetricNotificationSuccessTotal,
+		errorNotificationCounter:     MetricNotificationFailedTotal,
+		sendNotificationRunHistogram: MetricNotificationSend,
 
 		k8sRequestsCounter: cfg.K8SRequestProvider,
+
+		rolloutDurationTotal:       rolloutDurationTotal,
+		rolloutDurationProgression: rolloutDurationProgression,
+		rolloutDurationManualPause: rolloutDurationManualPause,
 	}
+}
+
+// filteredGatherer wraps a prometheus.Gatherer and returns only the metric
+// families whose name starts with keepPrefix. It is used to expose the
+// controller_runtime_* families from controller-runtime's registry while
+// dropping the default go_*/process_* collectors it also registers, which would
+// otherwise collide with registry.DefaultGatherer and fail the whole scrape.
+func filteredGatherer(g prometheus.Gatherer, keepPrefix string) prometheus.Gatherer {
+	return prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+		mfs, err := g.Gather()
+		if err != nil {
+			return nil, err
+		}
+		filtered := mfs[:0]
+		for _, mf := range mfs {
+			if strings.HasPrefix(mf.GetName(), keepPrefix) {
+				filtered = append(filtered, mf)
+			}
+		}
+		return filtered, nil
+	})
 }
 
 // IncRolloutReconcile increments the reconcile counter for a Rollout
@@ -132,6 +226,11 @@ func (m *MetricsServer) IncAnalysisRunReconcile(ar *v1alpha1.AnalysisRun, durati
 	m.reconcileAnalysisRunHistogram.WithLabelValues(ar.Namespace, ar.Name).Observe(duration.Seconds())
 }
 
+// IncRolloutPluginReconcile increments the reconcile counter for a RolloutPlugin
+func (m *MetricsServer) IncRolloutPluginReconcile(rp *v1alpha1.RolloutPlugin, duration time.Duration) {
+	m.reconcileRolloutPluginHistogram.WithLabelValues(rp.Namespace, rp.Name).Observe(duration.Seconds())
+}
+
 // IncError increments the reconcile counter for an rollout
 func (m *MetricsServer) IncError(namespace, name string, kind string) {
 	switch kind {
@@ -141,7 +240,43 @@ func (m *MetricsServer) IncError(namespace, name string, kind string) {
 		m.errorAnalysisRunCounter.WithLabelValues(namespace, name).Inc()
 	case log.ExperimentKey:
 		m.errorExperimentCounter.WithLabelValues(namespace, name).Inc()
+	case log.RolloutPluginKey:
+		m.errorRolloutPluginCounter.WithLabelValues(namespace, name).Inc()
 	}
+}
+
+// EmitRolloutDuration emits duration metrics from RolloutDurationStatus
+// Only emits if FinishedAt is set (indicating the rollout has completed)
+// Uses the CompletionStatus field for the metric status label
+func (m *MetricsServer) EmitRolloutDuration(ds *v1alpha1.RolloutDurationStatus) {
+	if ds == nil || ds.RolloutStartedAt == nil || ds.FinishedAt == nil {
+		return
+	}
+
+	// Get the completion status from the object
+	status := ds.GetCompletionStatus()
+	if status == "" {
+		return
+	}
+
+	// Calculate total duration from start to finish
+	total := ds.FinishedAt.Sub(ds.RolloutStartedAt.Time)
+
+	// Calculate manual pause time from accumulated duration
+	manualPause := time.Duration(0)
+	if ds.TotalManualPauseDurationSeconds != nil {
+		manualPause = time.Duration(*ds.TotalManualPauseDurationSeconds) * time.Second
+	}
+
+	// Progression = total - manual pause
+	progression := total - manualPause
+
+	// Emit metrics with the CompletionStatus value as the status label, consistent
+	// with how phase enums label rollout_info/analysis_run_info/experiment_info
+	statusLabel := string(status)
+	m.rolloutDurationTotal.WithLabelValues(statusLabel).Observe(total.Seconds())
+	m.rolloutDurationProgression.WithLabelValues(statusLabel).Observe(progression.Seconds())
+	m.rolloutDurationManualPause.WithLabelValues(statusLabel).Observe(manualPause.Seconds())
 }
 
 // Remove removes the metrics server from the registry
@@ -184,6 +319,18 @@ func (m *MetricsServer) Remove(namespace string, name string, kind string) {
 
 			MetricExperimentReconcile.Delete(map[string]string{"namespace": namespace, "name": name})
 			MetricExperimentReconcileError.Delete(map[string]string{"namespace": namespace, "name": name})
+
+		case log.RolloutPluginKey:
+			m.reconcileRolloutPluginHistogram.Delete(map[string]string{"namespace": namespace, "name": name})
+			m.errorRolloutPluginCounter.Delete(map[string]string{"namespace": namespace, "name": name})
+
+			m.successNotificationCounter.DeletePartialMatch(map[string]string{"namespace": namespace, "name": name})
+			m.errorNotificationCounter.DeletePartialMatch(map[string]string{"namespace": namespace, "name": name})
+			m.sendNotificationRunHistogram.DeletePartialMatch(map[string]string{"namespace": namespace, "name": name})
+
+			MetricRolloutPluginReconcile.Delete(map[string]string{"namespace": namespace, "name": name})
+			MetricRolloutPluginReconcileError.Delete(map[string]string{"namespace": namespace, "name": name})
+			MetricRolloutPluginEventsTotal.DeletePartialMatch(map[string]string{"namespace": namespace, "name": name})
 		}
 	}(namespace, name, kind)
 

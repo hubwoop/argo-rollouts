@@ -74,15 +74,15 @@ func TestLintInvalidRollout(t *testing.T) {
 		},
 		{
 			"testdata/invalid-service-labels.yml",
-			"Error: spec.strategy.canary.canaryService: Invalid value: \"istio-host-split-canary\": Service \"istio-host-split-canary\" has unmatch label \"app\" in rollout\n",
+			"Error: spec.strategy.canary.canaryService: Invalid value: \"istio-host-split-canary\": Service \"istio-host-split-canary\" has label that doesn't match \"app\" in rollout\n",
 		},
 		{
 			"testdata/invalid-ping-pong.yml",
-			"Error: spec.strategy.canary.pingPong.pingService: Invalid value: \"ping-service\": Service \"ping-service\" has unmatch label \"app\" in rollout\n",
+			"Error: spec.strategy.canary.pingPong.pingService: Invalid value: \"ping-service\": Service \"ping-service\" has label that doesn't match \"app\" in rollout\n",
 		},
 		{
 			"testdata/invalid-ingress-smi-multi.yml",
-			"Error: spec.strategy.canary.canaryService: Invalid value: \"rollout-smi-experiment-canary\": Service \"rollout-smi-experiment-canary\" has unmatch label \"app\" in rollout\n",
+			"Error: spec.strategy.canary.canaryService: Invalid value: \"rollout-smi-experiment-canary\": Service \"rollout-smi-experiment-canary\" has label that doesn't match \"app\" in rollout\n",
 		},
 		{
 			filename: "testdata/invalid-nginx-canary.yml",
@@ -111,4 +111,23 @@ func TestLintInvalidRollout(t *testing.T) {
 	for _, t := range tests {
 		runCmd(t.filename, t.errmsg)
 	}
+}
+
+func TestLintRolloutWithEphemeralMetadataOverrideWarning(t *testing.T) {
+	tf, o := options.NewFakeArgoRolloutsOptions()
+	defer tf.Cleanup()
+
+	cmd := NewCmdLint(o)
+	cmd.PersistentPreRunE = o.PersistentPreRunE
+	cmd.SetArgs([]string{"-f", "testdata/warning-ephemeral-metadata-override.yml"})
+	err := cmd.Execute()
+	assert.NoError(t, err)
+
+	stdout := o.Out.(*bytes.Buffer).String()
+	stderr := o.ErrOut.(*bytes.Buffer).String()
+	assert.Empty(t, stdout)
+	assert.Equal(t,
+		"Warning: Rollout \"warning-rollout\" defines label \"role\" in both spec.template.metadata.labels and spec.strategy.canary.canaryMetadata.labels. Overriding pod template metadata with ephemeral metadata is deprecated and will be prohibited in a future version of Argo Rollouts. Define it in only one place.\n"+
+			"Warning: Rollout \"warning-rollout\" defines label \"role\" in both spec.template.metadata.labels and spec.strategy.canary.stableMetadata.labels. Overriding pod template metadata with ephemeral metadata is deprecated and will be prohibited in a future version of Argo Rollouts. Define it in only one place.\n",
+		stderr)
 }

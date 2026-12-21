@@ -44,6 +44,10 @@
                                                     "name": {
                                                         "description": "Name is the name of the secret",
                                                         "type": "string"
+                                                    },
+                                                    "sharedSecret": {
+                                                        "description": "SharedSecret indicates the secret should be read from the namespace\nmentioned by --analysis-shared-secret-namespace flag.",
+                                                        "type": "boolean"
                                                     }
                                                 },
                                                 "required": [
@@ -329,6 +333,11 @@
                                                         "type": "object"
                                                     },
                                                     "query": {
+                                                        "type": "string"
+                                                    },
+                                                    "requestTimeout": {
+                                                        "default": "10s",
+                                                        "description": "RequestTimeout overrides the HTTP client timeout for requests to the Datadog API (e.g. 10s, 30s; default: 10s).",
                                                         "type": "string"
                                                     },
                                                     "secretRef": {
@@ -6115,6 +6124,10 @@
                                             "newRelic": {
                                                 "description": "NewRelic specifies the newrelic metric to query",
                                                 "properties": {
+                                                    "accountId": {
+                                                        "description": "AccountID optionally overrides the account-id from the profile secret, allowing a single\ncredential/profile to query any New Relic account. When empty, the account-id from the\nprofile secret is used (backward compatible).",
+                                                        "type": "string"
+                                                    },
                                                     "profile": {
                                                         "description": "Profile is the name of the secret holding NR account configuration",
                                                         "type": "string"
@@ -6149,6 +6162,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -6284,6 +6324,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -6462,6 +6529,10 @@
                                                     "name": {
                                                         "description": "Name is the name of the secret",
                                                         "type": "string"
+                                                    },
+                                                    "sharedSecret": {
+                                                        "description": "SharedSecret indicates the secret should be read from the namespace\nmentioned by --analysis-shared-secret-namespace flag.",
+                                                        "type": "boolean"
                                                     }
                                                 },
                                                 "required": [
@@ -6747,6 +6818,11 @@
                                                         "type": "object"
                                                     },
                                                     "query": {
+                                                        "type": "string"
+                                                    },
+                                                    "requestTimeout": {
+                                                        "default": "10s",
+                                                        "description": "RequestTimeout overrides the HTTP client timeout for requests to the Datadog API (e.g. 10s, 30s; default: 10s).",
                                                         "type": "string"
                                                     },
                                                     "secretRef": {
@@ -12533,6 +12609,10 @@
                                             "newRelic": {
                                                 "description": "NewRelic specifies the newrelic metric to query",
                                                 "properties": {
+                                                    "accountId": {
+                                                        "description": "AccountID optionally overrides the account-id from the profile secret, allowing a single\ncredential/profile to query any New Relic account. When empty, the account-id from the\nprofile secret is used (backward compatible).",
+                                                        "type": "string"
+                                                    },
                                                     "profile": {
                                                         "description": "Profile is the name of the secret holding NR account configuration",
                                                         "type": "string"
@@ -12567,6 +12647,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -12702,6 +12809,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -12896,6 +13030,10 @@
                                                     "name": {
                                                         "description": "Name is the name of the secret",
                                                         "type": "string"
+                                                    },
+                                                    "sharedSecret": {
+                                                        "description": "SharedSecret indicates the secret should be read from the namespace\nmentioned by --analysis-shared-secret-namespace flag.",
+                                                        "type": "boolean"
                                                     }
                                                 },
                                                 "required": [
@@ -13181,6 +13319,11 @@
                                                         "type": "object"
                                                     },
                                                     "query": {
+                                                        "type": "string"
+                                                    },
+                                                    "requestTimeout": {
+                                                        "default": "10s",
+                                                        "description": "RequestTimeout overrides the HTTP client timeout for requests to the Datadog API (e.g. 10s, 30s; default: 10s).",
                                                         "type": "string"
                                                     },
                                                     "secretRef": {
@@ -18967,6 +19110,10 @@
                                             "newRelic": {
                                                 "description": "NewRelic specifies the newrelic metric to query",
                                                 "properties": {
+                                                    "accountId": {
+                                                        "description": "AccountID optionally overrides the account-id from the profile secret, allowing a single\ncredential/profile to query any New Relic account. When empty, the account-id from the\nprofile secret is used (backward compatible).",
+                                                        "type": "string"
+                                                    },
                                                     "profile": {
                                                         "description": "Profile is the name of the secret holding NR account configuration",
                                                         "type": "string"
@@ -19001,6 +19148,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -19136,6 +19310,33 @@
                                                     "authentication": {
                                                         "description": "Authentication details",
                                                         "properties": {
+                                                            "basicAuth": {
+                                                                "description": "BasicAuth config",
+                                                                "properties": {
+                                                                    "password": {
+                                                                        "description": "Password is the access policy token",
+                                                                        "type": "string"
+                                                                    },
+                                                                    "username": {
+                                                                        "description": "Username is the username in grafana cloud",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
+                                                            "google": {
+                                                                "description": "Google config, an empty object enables Application Default Credentials",
+                                                                "properties": {
+                                                                    "scopes": {
+                                                                        "description": "OAuth2 scopes, defaults to https://www.googleapis.com/auth/monitoring.read",
+                                                                        "items": {
+                                                                            "type": "string"
+                                                                        },
+                                                                        "type": "array"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            },
                                                             "oauth2": {
                                                                 "description": "OAuth2 config",
                                                                 "properties": {
@@ -19334,6 +19535,10 @@
                                                                 "name": {
                                                                     "description": "Name is the name of the secret",
                                                                     "type": "string"
+                                                                },
+                                                                "sharedSecret": {
+                                                                    "description": "SharedSecret indicates the secret should be read from the namespace\nmentioned by --analysis-shared-secret-namespace flag.",
+                                                                    "type": "boolean"
                                                                 }
                                                             },
                                                             "required": [
@@ -30433,6 +30638,155 @@
                 {
                     "group": "argoproj.io",
                     "kind": "Rollout",
+                    "version": "v1alpha1"
+                }
+            ]
+        },
+        "io.argoproj.v1alpha1.RolloutPlugin": {
+            "properties": {
+                "spec": {
+                    "description": "RolloutPluginSpec is the spec for a RolloutPlugin resource",
+                    "properties": {
+                        "strategy": {
+                            "description": "Strategy defines the deployment strategy",
+                            "properties": {
+                                "canary": {
+                                    "description": "Canary strategy configuration.",
+                                    "properties": {
+                                        "analysis": {
+                                            "description": "Analysis runs a background analysis for the duration of the rollout.",
+                                            "properties": {
+                                                "args": {
+                                                    "description": "Args the arguments that will be added to the AnalysisRuns",
+                                                    "items": {
+                                                        "description": "AnalysisRunArgument argument to add to analysisRun",
+                                                        "properties": {
+                                                            "name": {
+                                                                "description": "Name argument name",
+                                                                "type": "string"
+                                                            },
+                                                            "value": {
+                                                                "description": "Value a hardcoded value for the argument. This field is a one of field with valueFrom",
+                                                                "type": "string"
+                                                            },
+                                                            "valueFrom": {
+                                                                "description": "ValueFrom A reference to where the value is stored. This field is a one of field with valueFrom",
+                                                                "properties": {
+                                                                    "fieldRef": {
+                                                                        "description": "FieldRef",
+                                                                        "properties": {
+                                                                            "fieldPath": {
+                                                                                "description": "Required: Path of the field to select in the specified API version",
+                                                                                "type": "string"
+                                                                            }
+                                                                        },
+                                                                        "required": [
+                                                                            "fieldPath"
+                                                                        ],
+                                                                        "type": "object"
+                                                                    },
+                                                                    "podTemplateHashValue": {
+                                                                        "description": "PodTemplateHashValue gets the value from one of the children ReplicaSet's Pod Template Hash",
+                                                                        "type": "string"
+                                                                    }
+                                                                },
+                                                                "type": "object"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "name"
+                                                        ],
+                                                        "type": "object"
+                                                    },
+                                                    "type": "array",
+                                                    "x-kubernetes-patch-merge-key": "name",
+                                                    "x-kubernetes-patch-strategy": "merge"
+                                                },
+                                                "dryRun": {
+                                                    "description": "DryRun object contains the settings for running the analysis in Dry-Run mode",
+                                                    "items": {
+                                                        "description": "DryRun defines the settings for running the analysis in Dry-Run mode.",
+                                                        "properties": {
+                                                            "metricName": {
+                                                                "description": "Name of the metric which needs to be evaluated in the Dry-Run mode. Wildcard '*' is supported and denotes all\nthe available metrics.",
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "metricName"
+                                                        ],
+                                                        "type": "object"
+                                                    },
+                                                    "type": "array",
+                                                    "x-kubernetes-patch-merge-key": "metricName",
+                                                    "x-kubernetes-patch-strategy": "merge"
+                                                },
+                                                "measurementRetention": {
+                                                    "description": "MeasurementRetention object contains the settings for retaining the number of measurements during the analysis",
+                                                    "items": {
+                                                        "description": "MeasurementRetention defines the settings for retaining the number of measurements during the analysis.",
+                                                        "properties": {
+                                                            "limit": {
+                                                                "description": "Limit is the maximum number of measurements to be retained for this given metric.",
+                                                                "format": "int32",
+                                                                "type": "integer"
+                                                            },
+                                                            "metricName": {
+                                                                "description": "MetricName is the name of the metric on which this retention policy should be applied.",
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "required": [
+                                                            "limit",
+                                                            "metricName"
+                                                        ],
+                                                        "type": "object"
+                                                    },
+                                                    "type": "array",
+                                                    "x-kubernetes-patch-merge-key": "metricName",
+                                                    "x-kubernetes-patch-strategy": "merge"
+                                                },
+                                                "templates": {
+                                                    "description": "Templates reference to a list of analysis templates to combine for an AnalysisRun",
+                                                    "items": {
+                                                        "properties": {
+                                                            "clusterScope": {
+                                                                "description": "Whether to look for the templateName at cluster scope or namespace scope",
+                                                                "type": "boolean"
+                                                            },
+                                                            "templateName": {
+                                                                "description": "TemplateName name of template to use in AnalysisRun",
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        "type": "object"
+                                                    },
+                                                    "type": "array",
+                                                    "x-kubernetes-patch-merge-key": "templateName",
+                                                    "x-kubernetes-patch-strategy": "merge"
+                                                }
+                                            },
+                                            "type": "object"
+                                        }
+                                    },
+                                    "type": "object"
+                                }
+                            },
+                            "type": "object"
+                        }
+                    },
+                    "required": [
+                        "plugin",
+                        "strategy",
+                        "workloadRef"
+                    ],
+                    "type": "object"
+                }
+            },
+            "x-kubernetes-group-version-kind": [
+                {
+                    "group": "argoproj.io",
+                    "kind": "RolloutPlugin",
                     "version": "v1alpha1"
                 }
             ]
